@@ -1,12 +1,11 @@
 """
-Structural Allocation Grid — WATCHLIST-MAXIMAL BUILD (v4.3 with ROBOTICS)
+Structural Allocation Grid — WATCHLIST-MAXIMAL BUILD (v4.4 with ROBOTICS & INFRA EXPANSION)
 Pure data encoding (sections -> layers -> target weights -> tickers ->
 protocol/thesis). No Streamlit, no network calls; safe to import anywhere.
-
 Core portfolio (sums to 100%):
 INFRA 13% + ENERGY & COMMODITY 17% + AI/SEMIS 9% + EM 7%
-+ Biz & Futuristic Overlay 5% + ROBOTICS 5%
-+ BTC 24% + GOLD 10% + CASH 10% = 100%
+Biz & Futuristic Overlay 5% + ROBOTICS 5%
+BTC 24% + GOLD 10% + CASH 10% = 100%
 """
 
 SECTIONS = {
@@ -16,35 +15,33 @@ SECTIONS = {
             "Layer 1: Hard Assets & Global Freight": {
                 "weight": 0.35,
                 "tickers": ["TPL", "ADPORTS.AD", "ICTEF", "CNI", "CP", "UNP", "MATX", "DSV.CO", "RYN"],
-                "protocol": "Landowners, royalty engines, maritime ports, and Class I transcontinental "
-                "freight rail networks; Jones Act maritime shipping (MATX) and global "
-                "freight forwarding / contract logistics integration (DSV).",
+                "protocol": "Landowners, royalty engines, maritime ports, and Class I transcontinental freight rail networks; Jones Act maritime shipping (MATX) and global freight forwarding / contract logistics integration (DSV).",
             },
-            "Layer 2: Electrification, Grid & Utilities": {
+            "Layer 2: Electrification, Grid & AI-Power": {
                 "weight": 0.40,
-                "tickers": ["LIN", "ABBN.SW", "SU.PA", "GEV", "ETN", "NVT", "CEG", "PWR",
-                            "PRY.MI", "5801.T", "VRT", "AGX", "PH", "BE", "AI.PA"],
-                "satellites": ["PH", "BE"],
-                "protocol": "Industrial gases, power electrification, grid equipment, clean nuclear for "
-                "data centers, HV/subsea cabling (PRY.MI), AI-DC optical/power cabling "
-                "(Fujikura), DC power & liquid cooling (VRT), power EPC (PWR, AGX), "
-                "motion control (PH), fuel cells (BE).",
+                "tickers": [
+                    "LIN", "ABBN.SW", "SU.PA", "GEV", "ETN", "NVT", "CEG", "PWR",
+                    "PRY.MI", "5801.T", "VRT", "AGX", "PH", "BE", "AI.PA",
+                    "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID", "POWL"
+                ],
+                "satellites": ["PH", "BE", "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID", "POWL"],
+                "protocol": "Industrial gases, power electrification, grid equipment, clean nuclear for data centers, HV/subsea cabling (PRY.MI), AI-DC optical/power cabling (Fujikura), DC power & liquid cooling (VRT), power EPC (PWR, AGX), motion control & power products (PH, NVT), gases (LIN). Additions: AI-factory networking/sensing (ZBRA, TER, HUBB), grid modernization (ERII, GRID/TANTALUS), power components (POWL, FUWAY).",
             },
             "Layer 3: Water & Environmental": {
                 "weight": 0.10,
                 "tickers": ["XYL", "ECL", "WM", "RSG", "CWCO", "BMI", "LNN"],
-                "satellites": ["CWCO", "BMI"],
-                "protocol": "Water tech and environmental waste: treatment, smart metering, process "
-                "chemistry, waste duopoly, niche desalination.",
+                "satellites": ["CWCO", "BMI", "LNN"],
+                "protocol": "Water scarcity & waste oligopolies: smart metering (BMI), treatment (XYL), process chemistry (ECL), waste duopoly (WM/RSG), niche desalination (CWCO).",
             },
-            "Layer 4: Cyber, Networking & Tech-Adjacent": {
+            "Layer 4: Cyber, Networking & Edge": {
                 "weight": 0.15,
-                "tickers": ["ANET", "FTNT", "CHKP", "CRWD", "ZS", "PANW", "OKTA", "ADTN", "CALX", "HLIT"],
-                "satellites": ["ADTN", "CALX", "HLIT"],
+                "tickers": [
+                    "ANET", "FTNT", "CHKP", "CRWD", "ZS", "PANW", "OKTA",
+                    "ADTN", "CALX", "HLIT", "ALAB", "CRDO"
+                ],
+                "satellites": ["ADTN", "CALX", "HLIT", "ALAB", "CRDO"],
                 "core_eligible": ["PANW"],
-                "protocol": "Data center networking switches, zero-trust/perimeter cloud cybersecurity, "
-                "identity (OKTA); broadband-access satellites. FTNT/CHKP and CRWD/ZS were "
-                "either/or pairs -- BOTH members kept; layer weight is a shared ceiling.",
+                "protocol": "Zero-trust perimeter and AI-factory networking: switching (ANET), platform security (PANW/CRWD/FTNT), identity (OKTA); broadband-access satellites (ADTN/CALX/HLIT/ALAB/CRDO). FTNT/CHKP and CRWD/ZS were either/or pairs -- BOTH members kept; layer weight is a shared ceiling.",
             },
         },
     },
@@ -54,27 +51,25 @@ SECTIONS = {
             "Layer 1: Monetary Royalties": {
                 "weight": 0.30,
                 "tickers": ["FNV", "WPM", "BSM", "DMLP", "AEM"],
-                "satellites": ["BSM", "DMLP"],
-                "protocol": "Precious metals streaming and asset-light gold/silver royalty engines; "
-                "BSM/DMLP add an energy/mineral royalty tail.",
+                "satellites": ["BSM", "DMLP", "AEM"],
+                "protocol": "Precious metals streaming and asset-light gold/silver royalty engines; BSM/DMLP add an energy/mineral royalty tail.",
             },
-            "Layer 2: Baseload & Nuclear Energy": {
+            "Layer 2: Baseload & Nuclear Fuel": {
                 "weight": 0.40,
                 "tickers": ["CCJ", "UUUU", "CNQ", "XOM", "SU", "EQT", "CVX", "CNR.TO", "IMO", "DINO", "DTM", "NTOIY"],
-                "satellites": ["CVX"],
+                "satellites": ["CVX", "CNR.TO", "IMO", "DINO", "DTM", "NTOIY"],
                 "light_only": ["XOM"],
-                "protocol": "Uranium pure-plays for nuclear baseload (CCJ, UUUU), oil sands, natural gas, "
-                "and integrated supermajors. XOM = Light weighting only, per grid. CVX kept "
-                "on the watchlist as alternate supermajor expression.",
+                "protocol": "Uranium pure-plays for nuclear baseload (CCJ, UUUU), oil sands, natural gas, and integrated supermajors. XOM = Light weighting only, per grid. CVX kept on the watchlist as alternate supermajor expression.",
             },
             "Layer 3: Industrial & Critical Materials": {
                 "weight": 0.30,
-                "tickers": ["FCX", "SCCO", "BHP", "NEM", "STLD", "CAT", "3750.HK",
-                            "COP", "NUE", "HBM", "AA", "ALB", "ALM", "LYL.AX", "ADM", "CTVA", "LYSCF"],
-                "satellites": ["COP", "NUE", "HBM", "AA", "ALB", "ALM", "LYL.AX"],
-                "protocol": "Copper/iron mining for global electrification, efficient steel, heavy "
-                "machinery, batteries/storage (CATL), aluminum, lithium, tungsten, and mining "
-                "engineering services. COP/NUE retained on the watchlist.",
+                "tickers": [
+                    "FCX", "SCCO", "BHP", "NEM", "STLD", "CAT", "3750.HK",
+                    "COP", "NUE", "HBM", "AA", "ALB", "ALM", "LYL.AX",
+                    "ADM", "CTVA", "LYSCF"
+                ],
+                "satellites": ["COP", "NUE", "HBM", "AA", "ALB", "ALM", "LYL.AX", "ADM", "CTVA", "LYSCF"],
+                "protocol": "Copper/iron mining for global electrification, efficient steel, heavy machinery, batteries/storage (CATL 3750.HK), aluminum, lithium, tungsten, and mining engineering services. COP/NUE retained on the watchlist.",
             },
         },
     },
@@ -85,30 +80,24 @@ SECTIONS = {
                 "weight": 0.45,
                 "tickers": ["TSM", "ASML", "SHECY", "ENTG", "GFS", "6920.T", "AXTI", "ALMU", "AMKR"],
                 "satellites": ["6920.T", "AXTI", "ALMU", "AMKR"],
-                "protocol": "Structural monopolies in advanced foundries, EUV lithography systems, silicon "
-                "wafers, and EUV mask inspection; materials/filtration (ENTG) and differentiated "
-                "foundry (GFS); photonics/substrate satellites (AXTI, ALMU -- verify).",
+                "protocol": "Structural monopolies in advanced foundries, EUV lithography systems, silicon wafers, and EUV mask inspection; materials/filtration (ENTG) and differentiated foundry (GFS); photonics/substrate satellites (AXTI, ALMU -- verify).",
             },
             "Layer 2: Architecture, Robotics, Edge & Memory": {
                 "weight": 0.30,
                 "tickers": ["AVGO", "CDNS", "QCOM", "FANUY", "8035.T", "SNPS", "MRAM", "AMBA", "PENG", "LSCC"],
-                "satellites": ["MRAM", "AMBA", "PENG"],
-                "protocol": "Custom AI ASICs, EDA software, edge AI silicon, industrial factory robotics; "
-                "memory IP/security (MRAM), edge vision (AMBA), AI memory modules (PENG).",
+                "satellites": ["MRAM", "AMBA", "PENG", "LSCC"],
+                "protocol": "Custom AI ASICs, EDA software, edge AI silicon, industrial factory robotics; memory IP/security (MRAM), edge vision (AMBA), AI memory modules (PENG).",
             },
             "Layer 3: Velocity Applications": {
                 "weight": 0.15,
                 "tickers": ["NOW", "STX"],
-                "protocol": "Enterprise generative AI workflow automation and high-capacity mass cloud "
-                "storage. (PANW moved to INFRA Layer 4 when cyber was consolidated; still in "
-                "universe and still core-eligible.)",
+                "protocol": "Enterprise generative AI workflow automation and high-capacity mass cloud storage. (PANW moved to INFRA Layer 4 when cyber was consolidated; still in universe and still core-eligible.)",
             },
             "Layer 4: Vertical Software & Data Monopolies": {
                 "weight": 0.10,
                 "tickers": ["VRSN", "MANH", "WTC.AX", "DSGX", "FDS", "KXS.TO", "TRMB", "IKTSY"],
                 "satellites": ["KXS.TO", "TRMB", "IKTSY"],
-                "protocol": "Toll-booth data monopolies: domain registry, supply-chain and logistics "
-                "software, financial data, geospatial, and quality-certification infrastructure.",
+                "protocol": "Toll-booth data monopolies: .com/.net registry (VRSN), supply-chain and logistics software (Manhattan, Kinaxis, Descartes), financial data (FactSet), geospatial (Trimble), and quality-certification infrastructure (Intertek).",
             },
         },
     },
@@ -117,26 +106,27 @@ SECTIONS = {
         "layers": {
             "Layer 1: INDIA": {
                 "weight": 0.50,
-                "tickers": ["ABB.NS", "SIEMENS.NS", "POWERINDIA.NS", "CGPOWER.NS", "DIXON.NS", "KAYNES.NS",
-                            "HFCL.NS", "CONCOR.NS", "SUNPHARMA.NS", "HCLTECH.NS", "PIIND.NS", "STLTECH.NS",
-                            "PRECWIRE.NS", "MTARTECH.NS", "HINDCOPPER.NS", "DIACABS.NS"],
+                "tickers": [
+                    "ABB.NS", "SIEMENS.NS", "POWERINDIA.NS", "CGPOWER.NS", "DIXON.NS", "KAYNES.NS",
+                    "HFCL.NS", "CONCOR.NS", "SUNPHARMA.NS", "HCLTECH.NS", "PIIND.NS", "STLTECH.NS",
+                    "PRECWIRE.NS", "MTARTECH.NS", "HINDCOPPER.NS", "DIACABS.NS"
+                ],
                 "satellites": ["PIIND.NS", "STLTECH.NS", "PRECWIRE.NS", "MTARTECH.NS", "HINDCOPPER.NS", "DIACABS.NS"],
-                "protocol": "Indian grid modernization, power transmission, EMS/electronics manufacturing, "
-                "rail logistics, agrochemicals, pharmaceuticals, and enterprise IT services.",
+                "protocol": "Indian capex/EMS super-cycle: grid & electrification (CG Power, Hitachi, HFCL, Sterlite, Precision Wires), electronics manufacturing (Dixon, Kaynes, MTAR), resources/logistics (Hindustan Copper, Concor), quality consumption (Sun Pharma, HCLTech, PI Industries).",
             },
             "Layer 2: GCC": {
                 "weight": 0.20,
                 "tickers": ["2222.SR", "ADNOCGAS.AB", "2082.SR", "7010.SR"],
-                "protocol": "Highly cash-generative regional energy, natural gas processing, water "
-                "desalination, and telecom/digital infrastructure.",
+                "protocol": "Cash-generative regional energy, natural gas processing, water desalination, and telecom/digital infrastructure recycling petrodollars into growth.",
             },
             "Layer 3: Other Jurisdictions": {
                 "weight": 0.30,
-                "tickers": ["TLK", "VALE", "0883.HK", "CSUAY", "0941.HK", "BABAF", "YPF",
-                            "0883.HK", "0941.HK", "INDO", "ISDE.L", "HIJP", "KAP.IL"],
+                "tickers": [
+                    "TLK", "VALE", "0883.HK", "CSUAY", "0941.HK", "BABAF", "YPF",
+                    "INDO", "ISDE.L", "HIJP", "KAP.IL", "CEO", "CHL"
+                ],
                 "satellites": ["CEO", "CHL", "INDO", "ISDE.L", "HIJP", "KAP.IL"],
-                "protocol": "Resource-rich emerging markets (Brazil/Indonesia), dominant international "
-                "infrastructure/telecom operators, China value (BABAF), LatAm energy (YPF).",
+                "protocol": "Resource-rich EM + China value: iron ore (Vale), Indonesian telecom (TLK/INDO), Chinese cash traps (Alibaba/BABAF, China Mobile/0941.HK, Shenhua/CSUAY, CNOOC/0883.HK), LatAm energy (YPF), diversified EM infra (ISDE, HIJP, KAP).",
             },
         },
     },
@@ -147,28 +137,24 @@ SECTIONS = {
             "Layer 1: Motion, Actuation & Factory Logistics": {
                 "weight": 0.35,
                 "tickers": ["FANUY", "6268.T", "6594.T", "6273.T", "6383.T"],
-                "protocol": "Precision reducers, servos, motion control (Fanuc, Nidec, Nabtesco), "
-                "pneumatics/automation (SMC - 6273.T), and automated logistics/warehousing (Daifuku - 6383.T).",
+                "protocol": "Embodied-AI picks & shovels: precision reducers, servos & motion control (Fanuc, Nabtesco 6268.T, Nidec 6594.T), pneumatics/automation (SMC 6273.T), and automated logistics/warehousing (Daifuku 6383.T).",
             },
             "Layer 2: Sense, Control & Digital Twin": {
                 "weight": 0.20,
                 "tickers": ["OMRNY", "CGNX", "AME", "DSY.PA"],
                 "core_eligible": ["AME", "CGNX"],
-                "protocol": "Machine vision (Cognex), industrial automation/sensors (Omron), "
-                "precision measurement/testing (AMETEK), and 3D design/digital twin software (Dassault).",
+                "protocol": "Machine vision (Cognex), industrial automation/sensors (Omron), precision measurement/testing (AMETEK), and 3D design/digital twin software (Dassault).",
             },
             "Layer 3: Edge & Power Silicon": {
                 "weight": 0.30,
                 # ASX = ASE Technology Holding (Global OSAT/Advanced Packaging Monopoly)
                 "tickers": ["IFX.DE", "NXPI", "MCHP", "TXN", "RNECY", "ARM", "ASX"],
-                "protocol": "Power management & MCUs for industrial edge (Infineon, NXP, Microchip, TI, Renesas), "
-                "CPU architecture (ARM), and advanced semiconductor packaging/testing (ASE Technology).",
+                "protocol": "Power management & MCUs for industrial edge (Infineon, NXP, Microchip, TI, Renesas), CPU architecture (ARM), and advanced semiconductor packaging/testing (ASE Technology).",
             },
             "Layer 4: EMS & Integration": {
                 "weight": 0.15,
                 "tickers": ["FLEX", "JBL", "TEL"],
-                "protocol": "Electronics Manufacturing Services (Flex, Jabil) and industrial connectivity/interconnects "
-                "(TE Connectivity - TEL). The 'hands' that build and wire the factory.",
+                "protocol": "Electronics Manufacturing Services (Flex, Jabil) and industrial connectivity/interconnects (TE Connectivity). The 'hands' that build and wire the factory — pays off on reshoring/sovereignty capex regardless of which model wins.",
             },
         },
     },
@@ -179,27 +165,23 @@ SECTIONS = {
             "NVO": {
                 "weight": 0.30,
                 "tickers": ["NVO"],
-                "protocol": "Global metabolic healthcare leader dominating GLP-1/obesity/diabetes "
-                "secular growth engines.",
+                "protocol": "Global metabolic healthcare leader dominating GLP-1/obesity/diabetes secular growth engines.",
                 "core_eligible": ["NVO"],
             },
             "AZN": {
                 "weight": 0.20,
                 "tickers": ["AZN"],
-                "protocol": "Advanced oncology, complex rare disease therapeutics, and deep "
-                "biopharmaceutical pipeline depth.",
+                "protocol": "Advanced oncology, complex rare disease therapeutics, and deep biopharmaceutical pipeline depth.",
             },
             "ISRG": {
                 "weight": 0.20,
                 "tickers": ["ISRG"],
-                "protocol": "Structural monopoly in da Vinci robotic-assisted minimally invasive "
-                "surgery ecosystems.",
+                "protocol": "Structural monopoly in da Vinci robotic-assisted minimally invasive surgery ecosystems.",
             },
             "TMO": {
                 "weight": 0.15,
                 "tickers": ["TMO"],
-                "protocol": "The universal foundational provider of life sciences tools, reagents, "
-                "and laboratory equipment.",
+                "protocol": "The universal foundational provider of life sciences tools, reagents, and laboratory equipment.",
             },
             "RHHBY": {
                 "weight": 0.15,
@@ -220,17 +202,17 @@ SECTIONS = {
                 "weight": 0.10,
                 "tickers": ["MSTR", "RIOT", "3350.T"],
                 "satellites": ["MSTR", "RIOT", "3350.T"],
-                "protocol": "High-volatility BTC expressions (treasury vehicle, miner). Capped satellite "
-                "sleeve; trim into NAV-premium strength.",
+                "protocol": "High-volatility BTC expressions (treasury vehicle, miner). Capped satellite sleeve; trim into NAV-premium strength.",
             },
         },
     },
-    "GOLD": {"target_pct": 0.10, "tickers": ["GOLD"], "protocol": "Physical."},
-    "CASH": {"target_pct": 0.10, "tickers": ["CASH"], "protocol": "Tactical parking / dry powder."},
+    "GOLD": {"target_pct": 0.10, "tickers": ["GOLD"], "protocol": "Physical. Monetary hedge, no counterparty."},
+    "CASH": {"target_pct": 0.10, "tickers": ["CASH"], "protocol": "Tactical Parking / Dry Powder. Drawdowns only."},
 }
 
 # No separate satellite tier -- everything lives inside SECTIONS above.
 SATELLITE = {}
+
 
 def flatten_universe() -> list[dict]:
     """
@@ -269,9 +251,11 @@ def flatten_universe() -> list[dict]:
                 })
     return rows
 
+
 NON_EQUITY_TICKERS = {"BTC", "GOLD", "CASH"}
 
 # Updated Core Eligible to include Robotics monopolies (ASE is a global OSAT monopoly)
+# and key Infra/Cyber names from latest grid
 CORE_ELIGIBLE_TICKERS = {
     "TPL", "ADPORTS.AD", "ICTEF", "CNI", "CP", "FNV", "WPM", "TSM", "ASML", "PANW",
     "NVO", "XYL", "WM", "RSG", "AME", "CGNX", "ASX",
@@ -291,6 +275,7 @@ __all__ = [
     "flatten_universe", "UNIVERSE", "NON_EQUITY_TICKERS", "NON_EQUITY",
     "CORE_ELIGIBLE_TICKERS", "CORE_ELIGIBLE", "SECTION_TARGETS",
 ]
+
 
 def __getattr__(name):
     if name.startswith("__") and name.endswith("__"):
