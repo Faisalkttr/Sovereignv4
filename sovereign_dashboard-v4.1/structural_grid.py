@@ -22,7 +22,7 @@ SECTIONS = {
                 "tickers": [
                     "LIN", "ABBN.SW", "SU.PA", "GEV", "ETN", "NVT", "CEG", "PWR",
                     "PRY.MI", "5801.T", "VRT", "AGX", "PH", "BE", "AI.PA",
-                    "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID", "POWL"
+                    "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID.TO", "POWL"
                 ],
                 "satellites": ["PH", "BE", "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID", "POWL"],
                 "protocol": "Industrial gases, power electrification, grid equipment, clean nuclear for data centers, HV/subsea cabling (PRY.MI), AI-DC optical/power cabling (Fujikura), DC power & liquid cooling (VRT), power EPC (PWR, AGX), motion control & power products (PH, NVT), gases (LIN). Additions: AI-factory networking/sensing (ZBRA, TER, HUBB), grid modernization (ERII, GRID/TANTALUS), power components (POWL, FUWAY).",
