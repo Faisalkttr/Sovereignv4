@@ -1,8 +1,9 @@
+import re
+import time
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
-
-import re
 
 # ----------------------------------------------------------------------
 # Revenue-row resolution (tolerant of Yahoo/Morningstar label changes)
@@ -175,6 +176,51 @@ class SovereignExpectationsEngine:
                 self._fetch_errors[attr_name] = f"{type(e).__name__}: {str(e)[:120]}"
         return pd.DataFrame()
 
+    def _get_info(self) -> dict:
+        """
+        Fetches `.info` once per engine instance, retrying transient network
+        failures. Never raises: on failure returns {} and records the reason in
+        self._fetch_errors["info"], so callers can fall back (fast_info,
+        statement data) or report a clear cause instead of a raw curl
+        traceback. A timeout here usually means Yahoo is throttling/blocking
+        the host (very common on shared cloud IPs such as Streamlit Cloud).
+        """
+        if getattr(self, "_info_cache", None) is not None:
+            return self._info_cache
+        if not hasattr(self, "_fetch_errors"):
+            self._fetch_errors = {}
+        last = None
+        for attempt in range(2):
+            try:
+                self._info_cache = self.stock.info or {}
+                if self._info_cache:
+                    return self._info_cache
+                last = "empty info dict"
+            except Exception as e:
+                last = f"{type(e).__name__}: {str(e)[:120]}"
+            time.sleep(1.5 * (attempt + 1))
+        self._fetch_errors["info"] = last
+        self._info_cache = {}
+        return self._info_cache
+
+    def _get_history(self, period="5y") -> pd.DataFrame:
+        """Price history with retries; raises ValueError with a clear cause instead of a raw traceback."""
+        last = None
+        for attempt in range(3):
+            try:
+                hist = self.stock.history(period=period)
+                if hist is not None and not hist.empty:
+                    return hist
+                last = "empty price history"
+            except Exception as e:
+                last = f"{type(e).__name__}: {str(e)[:120]}"
+            time.sleep(1.5 * (attempt + 1))
+        raise ValueError(
+            f"{self.ticker}: Failed to download historical price data ({last}). "
+            f"If this says timeout/connection, Yahoo is not answering from this host "
+            f"(rate-limit or blocked cloud IP) -- retry later; it is not a data/parsing problem."
+        )
+
     def _align_index_tz(self, series: pd.Series, reference_tz) -> pd.Series:
         """
         Aligns a series' DatetimeIndex to a reference timezone (or naive),
@@ -250,9 +296,7 @@ class SovereignExpectationsEngine:
         sharesOutstanding was available to reconstruct full history, or
         "low" when only a single current-day market cap value exists.
         """
-        hist = self.stock.history(period="5y")
-        if hist.empty:
-            raise ValueError(f"{self.ticker}: Failed to download historical price data.")
+        hist = self._get_history("5y")
 
         financials = self._safe_get_df("financials")
         quarterly_fin = self._safe_get_df("quarterly_financials")
@@ -305,11 +349,7 @@ class SovereignExpectationsEngine:
 
         if cadence is None:
             # Total hard fallback if financial tables fail completely.
-            try:
-                info = self.stock.info or {}
-            except Exception as e:
-                info = {}
-                self._fetch_errors["info"] = f"{type(e).__name__}: {str(e)[:120]}"
+            info = self._get_info()
             fallback_value = info.get("totalRevenue")
             if fallback_value is None or fallback_value <= 0:
                 errs = getattr(self, "_fetch_errors", {})
@@ -353,7 +393,7 @@ class SovereignExpectationsEngine:
                 f"{self.ticker}: No valid (non-NaN) closing prices found in history."
             )
 
-        info = self.stock.info or {}
+        info = self._get_info()
 
         def _valid_num(x):
             return (
