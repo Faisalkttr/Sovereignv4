@@ -1,234 +1,642 @@
-"""
-Streamlit entry point for the Sovereign Expectations Engine.
-
-DEPLOYMENT NOTE:
-On Streamlit Community Cloud, set this file (streamlit_app.py) as the
-"Main file path" in the app settings. app1.py contains only the engine
-class and has no Streamlit UI code of its own, which is why the
-previously-deployed app rendered a blank page.
-"""
+import re
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
+import yfinance as yf
 
-import sys
-from pathlib import Path
-
-sys.path.append(str(Path(__file__).resolve().parent.parent))
-from engines.expectations_engine import SovereignExpectationsEngine
-
-st.set_page_config(
-    page_title="Sovereign Expectations Engine",
-    page_icon="📊",
-    layout="wide",
+# ----------------------------------------------------------------------
+# Revenue-row resolution (tolerant of Yahoo/Morningstar label changes)
+# ----------------------------------------------------------------------
+# Yahoo is migrating its Financials tab to a Morningstar dataset whose line
+# items are renamed/split (e.g. "Operating Income" -> "Total Operating
+# Profit/Loss", revenue broken into components). An exact-match lookup on
+# "Total Revenue" then finds nothing and every downstream engine reports
+# "no usable revenue data" even though the statement itself loaded fine.
+_REVENUE_CANDIDATES = [
+    "Total Revenue", "Total Revenues", "Revenue", "Revenues", "Net Revenue",
+    "Net Sales", "Total Net Sales", "Sales", "Net Sales Revenue",
+    "Operating Revenue", "Total Operating Revenue",
+]
+_REVENUE_EXCLUDE = (
+    "cost", "expense", "growth", "pershare", "margin", "deferred", "unearned",
+    "receivable", "interest", "gain", "loss", "tax", "percent", "other",
+    "forecast", "estimate", "income",
 )
 
-# ----------------------------------------------------------------------
-# Cached data pulls — avoids re-hitting yfinance on every widget interaction
-# ----------------------------------------------------------------------
+
+def _norm_label(label) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def run_engine(ticker: str, is_core: bool):
+def find_revenue_row(fin_df):
     """
-    Runs the full engine pipeline for a ticker and returns both the
-    computed metrics dict and the underlying df_data (for charting).
-    Cached for an hour per (ticker, is_core) combination so repeated
-    interactions with the page don't re-download data every time.
+    Returns the index label of the best total-revenue row in a yfinance
+    statement DataFrame, or None. Order: exact (normalized) candidates first,
+    then any label containing 'total' + 'revenue'/'sales' that isn't a cost/growth/
+    per-share/etc. line, choosing the one with the largest latest value
+    (components can't exceed the total).
     """
-    engine = SovereignExpectationsEngine(ticker, is_core=is_core)
-    df_data = engine.hydrate_standalone_data()
-    metrics = engine.execute(df_data)
-    return metrics, df_data
+    if fin_df is None or fin_df.empty:
+        return None
+
+    norm_map = {_norm_label(lbl): lbl for lbl in fin_df.index}
+    for cand in _REVENUE_CANDIDATES:
+        lbl = norm_map.get(_norm_label(cand))
+        if lbl is not None and fin_df.loc[lbl].dropna().shape[0] > 0:
+            return lbl
+
+    best, best_val = None, -np.inf
+    for lbl in fin_df.index:
+        n = _norm_label(lbl)
+        # Only accept labels that read as a TOTAL. A lone component line
+        # (e.g. "Product Revenue") would silently understate revenue and
+        # produce a wrong P/S, which is worse than falling through to
+        # info['totalRevenue'].
+        if ("revenue" in n or "sales" in n) and "total" in n and not any(x in n for x in _REVENUE_EXCLUDE):
+            row = pd.to_numeric(fin_df.loc[lbl], errors="coerce").dropna()
+            if row.empty:
+                continue
+            val = float(row.sort_index().iloc[-1])
+            if val > best_val:
+                best, best_val = lbl, val
+    return best
 
 
-# ----------------------------------------------------------------------
-# Sidebar controls
-# ----------------------------------------------------------------------
+class SovereignExpectationsEngine:
+    """
+    Sovereign Expectations Engine v2.1 (hardened)
 
-st.sidebar.title("📊 Sovereign Expectations Engine")
-st.sidebar.caption("Implied market expectations & priced-for-perfection risk")
+    A completely decoupled, standalone analytical entity that processes
+    implied market expectations and priced-for-perfection risk profiles.
+    Operates independently or alongside Macro and v1.2 Engine architectures.
 
-ticker_input = st.sidebar.text_input("Ticker", value="AAPL").strip().upper()
-is_core = st.sidebar.checkbox(
-    "Core holding",
-    value=False,
-    help="Core holdings are anchored to the 75th percentile historical "
-         "multiple (scarcity premium tolerated). Non-core holdings are "
-         "anchored to the historical median multiple.",
-)
-run_clicked = st.sidebar.button("Run Analysis", type="primary", use_container_width=True)
+    Changes from v2.0:
+      - Fixed a tz_localize crash in the hard revenue fallback path.
+      - Revenue-row lookup now checks quarterly AND annual statements
+        instead of abandoning annual data whenever quarterly_financials
+        is non-empty but lacks a recognizable revenue row.
+      - Forward growth from analyst estimates is now clipped to the same
+        [-50%, +150%] band as the historical fallback, so a bad/garbled
+        analyst number can no longer blow out downstream math unchecked.
+      - "+1y" row selection is stricter, avoiding accidental matches on
+        "0y" (current year) or "-1y" (trailing) rows.
+      - Recent-momentum calculation is now cadence-aware (quarterly vs.
+        annual data get different, appropriately-sized windows) instead
+        of blindly taking the last 4 observations regardless of cadence.
+      - Revenue_TTM is forward-filled only; leading (pre-first-known-value)
+        rows are dropped instead of back-filled, so P/S is never computed
+        against a fabricated revenue figure.
+      - Market cap is no longer flattened into a constant across 5 years
+        of history when shares_outstanding is unavailable. Only the most
+        recent day gets a market-cap value in that case, and the engine
+        flags reduced confidence in the historical valuation anchors
+        rather than silently distorting the P/S history.
+      - Degenerate inputs (no revenue, no market cap, non-positive revenue)
+        now raise clear, specific errors instead of crashing deep inside
+        numpy/pandas or silently producing garbage.
+    """
 
-with st.sidebar.expander("Status legend"):
-    for label, description in SovereignExpectationsEngine.EXPECTATIONS_STATUS_LEGEND.items():
-        st.markdown(f"**{label}**  \n{description}")
+    EXPECTATIONS_STATUS_LEGEND = {
+        "✅ Forward Expectations Manageable": "Forward growth appears sufficient relative to the valuation normalization burden.",
+        "🟡 Execution-Dependent Premium": "The premium may be justified, but future returns depend on continued growth delivery.",
+        "🟠 High Execution Burden": "The market appears to require substantial forward growth to justify current valuation.",
+        "🔴 Priced-for-Perfection Risk": "Current valuation requires aggressive future growth assumptions and leaves limited room for disappointment."
+    }
 
-# ----------------------------------------------------------------------
-# Main panel
-# ----------------------------------------------------------------------
+    GROWTH_CLIP_BOUNDS = (-0.50, 1.50)
+    MIN_VALID_PS_OBSERVATIONS = 30  # below this, valuation anchors are flagged low-confidence
 
-st.title("Sovereign Expectations Engine")
+    def __init__(self, ticker: str, is_core: bool = False):
+        if not ticker or not isinstance(ticker, str):
+            raise ValueError("A non-empty string ticker is required.")
+        self.ticker = ticker.upper().strip()
+        self.is_core = is_core
+        self.stock = yf.Ticker(self.ticker)
 
-if not ticker_input:
-    st.info("Enter a ticker in the sidebar and click **Run Analysis** to begin.")
-    st.stop()
+        # Output Metrics Container
+        self.metrics = {}
 
-if not run_clicked and "last_result" not in st.session_state:
-    st.info("Click **Run Analysis** in the sidebar to fetch data and compute metrics.")
-    st.stop()
+    # ------------------------------------------------------------------
+    # Parsing / extraction helpers
+    # ------------------------------------------------------------------
 
-if run_clicked:
-    try:
-        with st.spinner(f"Fetching data and computing expectations for {ticker_input}..."):
-            metrics, df_data = run_engine(ticker_input, is_core)
-        st.session_state["last_result"] = (ticker_input, metrics, df_data)
-    except ValueError as e:
-        st.error(f"Could not complete analysis: {e}")
-        st.stop()
-    except Exception as e:
-        st.error(f"Unexpected error while analyzing {ticker_input}: {e}")
-        with st.expander("Show technical details"):
-            st.exception(e)
-        st.stop()
+    def _parse_estimate_number(self, value) -> float:
+        """Converts raw or string analyst estimates (e.g., '12.5B') into pure floats."""
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return np.nan
+        if isinstance(value, (int, float, np.integer, np.floating)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().replace(",", "").upper()
+            if text in ("", "N/A", "NA", "NAN", "-"):
+                return np.nan
+            multiplier = 1.0
+            if text.endswith("T"):
+                multiplier = 1e12
+                text = text[:-1]
+            elif text.endswith("B"):
+                multiplier = 1e9
+                text = text[:-1]
+            elif text.endswith("M"):
+                multiplier = 1e6
+                text = text[:-1]
+            elif text.endswith("K"):
+                multiplier = 1e3
+                text = text[:-1]
+            try:
+                return float(text) * multiplier
+            except Exception:
+                return np.nan
+        return np.nan
 
-if "last_result" not in st.session_state:
-    st.stop()
+    _STATEMENT_ALIASES = {
+        "financials": ["financials", "income_stmt", "get_income_stmt"],
+        "quarterly_financials": ["quarterly_financials", "quarterly_income_stmt"],
+    }
 
-shown_ticker, metrics, df_data = st.session_state["last_result"]
+    def _safe_get_df(self, attr_name: str) -> pd.DataFrame:
+        """
+        Safely extracts DataFrames from volatile yfinance endpoints. Tries
+        known aliases (yfinance has renamed these across versions) and
+        remembers the last exception so callers can report WHY a frame is
+        empty (rate-limit/network) instead of just "no data".
+        """
+        if not hasattr(self, "_fetch_errors"):
+            self._fetch_errors = {}
+        for name in self._STATEMENT_ALIASES.get(attr_name, [attr_name]):
+            try:
+                attr = getattr(self.stock, name)
+                result = attr() if callable(attr) else attr
+                if isinstance(result, pd.DataFrame) and not result.empty:
+                    return result
+            except AttributeError:
+                continue  # alias not present in this yfinance version
+            except Exception as e:
+                self._fetch_errors[attr_name] = f"{type(e).__name__}: {str(e)[:120]}"
+        return pd.DataFrame()
 
-# ----------------------------------------------------------------------
-# Headline status
-# ----------------------------------------------------------------------
+    def _align_index_tz(self, series: pd.Series, reference_tz) -> pd.Series:
+        """
+        Aligns a series' DatetimeIndex to a reference timezone (or naive),
+        regardless of whether the series' own index started tz-aware or not.
+        This is the single choke point for all tz handling in the engine,
+        so no downstream code needs to guess about tz-awareness.
+        """
+        idx = pd.to_datetime(series.index)
+        if reference_tz is not None:
+            if idx.tz is None:
+                idx = idx.tz_localize(reference_tz)
+            else:
+                idx = idx.tz_convert(reference_tz)
+        else:
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+        series = series.copy()
+        series.index = idx
+        return series
 
-st.subheader(f"{shown_ticker} — {metrics['Expectations Classification']}")
+    def _select_forward_revenue_row(self, index_labels) -> str:
+        """
+        Picks the analyst-estimate row that represents the NEXT fiscal year
+        of revenue, avoiding accidental matches on the current year ("0y")
+        or trailing year ("-1y") rows that a loose substring match could
+        otherwise pick up.
+        """
+        labels = [str(x) for x in index_labels]
 
-score = metrics["Expectations Burden Score"]
-score_col, conf_col = st.columns([2, 1])
-with score_col:
-    st.progress(min(max(score / 100, 0.0), 1.0))
-    st.caption(f"Expectations Burden Score: {score:.1f} / 100")
-with conf_col:
-    st.caption(
-        f"Forward estimate confidence: **{metrics['Forward Confidence']}**  \n"
-        f"Valuation anchor confidence: **{metrics['Valuation Anchor Confidence']}** "
-        f"({metrics['Valuation Anchor Observation Count']} observations, "
-        f"{metrics['Revenue Data Cadence']} revenue cadence)"
-    )
+        exact_tags = ["+1y", "next year", "nextyear"]
+        for tag in exact_tags:
+            matches = [lbl for lbl in labels if tag in lbl.lower()]
+            if matches:
+                return matches[0]
 
-if metrics["Valuation Anchor Confidence"] in ("low", "none"):
-    st.warning(
-        "Historical P/S anchors are based on limited or reconstructed data "
-        "for this ticker. Treat the required-growth and score figures below "
-        "as directional, not precise."
-    )
-if metrics["Forward Confidence"].startswith("Low"):
-    st.warning(
-        "No analyst estimate or usable historical growth trend was found. "
-        "Forward growth has been neutralized to 0% as a conservative fallback."
-    )
+        # "1y" alone is riskier (could theoretically appear elsewhere), so
+        # it's tried after the more explicit tags but before the loose pass.
+        matches = [lbl for lbl in labels if lbl.lower().replace(" ", "") in ("1y", "+1y")]
+        if matches:
+            return matches[0]
 
-st.divider()
+        # Loose fallback: contains "y" but is NOT the current-year ("0y")
+        # or trailing-year ("-1y") row.
+        loose_matches = [
+            lbl for lbl in labels
+            if "y" in lbl.lower()
+            and "0y" not in lbl.lower().replace(" ", "")
+            and "-1y" not in lbl.lower().replace(" ", "")
+        ]
+        if loose_matches:
+            return loose_matches[0]
 
-# ----------------------------------------------------------------------
-# Key metrics
-# ----------------------------------------------------------------------
+        return None
 
+    # ------------------------------------------------------------------
+    # Data hydration
+    # ------------------------------------------------------------------
 
-def fmt_pct(x):
-    return f"{x:.1%}" if x == x and np.isfinite(x) else "N/A"
+    def hydrate_standalone_data(self) -> pd.DataFrame:
+        """
+        Fallback internal data engine. Reconstructs necessary v1.2 historical
+        pipelines (Revenue_TTM, Market_Cap, PS_Ratio) if the engine is
+        executed completely solo.
 
+        df_data.attrs["revenue_cadence"] is set to one of:
+          "quarterly"     - TTM built by rolling 4 quarters of reported revenue
+          "annual"        - annual statement revenue used directly
+          "single_point"  - only a single current revenue figure was available
+        This cadence flag lets downstream momentum calculations use an
+        appropriately sized window instead of assuming quarterly spacing.
 
-def fmt_num(x, prefix="", suffix=""):
-    return f"{prefix}{x:,.2f}{suffix}" if x == x and np.isfinite(x) else "N/A"
+        df_data.attrs["market_cap_confidence"] is set to "high" when
+        sharesOutstanding was available to reconstruct full history, or
+        "low" when only a single current-day market cap value exists.
+        """
+        hist = self.stock.history(period="5y")
+        if hist.empty:
+            raise ValueError(f"{self.ticker}: Failed to download historical price data.")
 
+        financials = self._safe_get_df("financials")
+        quarterly_fin = self._safe_get_df("quarterly_financials")
 
-def fmt_money(x):
-    if x != x or not np.isfinite(x):
-        return "N/A"
-    for divisor, label in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
-        if abs(x) >= divisor:
-            return f"${x / divisor:,.2f}{label}"
-    return f"${x:,.0f}"
+        quarterly_rev_row = find_revenue_row(quarterly_fin)
+        annual_rev_row = find_revenue_row(financials)
 
+        # yfinance's free quarterly endpoint usually exposes only ~4-5
+        # quarters, so a rolling 4-quarter sum yields 1-2 TTM points. Stitch
+        # annual statement history in for any period BEFORE the quarterly
+        # series begins so valuation anchors aren't built on a few months.
+        cadence = None
+        quarterly_series = None
+        annual_series = None
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Current P/S", fmt_num(metrics["Current P/S"]))
-c2.metric(f"{metrics['Target Multiple Label']}", fmt_num(metrics["Target Multiple Value"]))
-c3.metric("Forward Revenue Growth (est.)", fmt_pct(metrics["Forward Revenue Growth Estimate"]))
-c4.metric("Required Revenue Growth", fmt_pct(metrics["Required Revenue Growth"]))
+        if quarterly_rev_row is not None:
+            quarterly_series = (
+                pd.to_numeric(quarterly_fin.loc[quarterly_rev_row], errors="coerce")
+                .dropna().sort_index().rolling(window=4).sum().dropna()
+            )
+            if quarterly_series.empty:
+                quarterly_series = None
 
-c5, c6, c7, c8 = st.columns(4)
-c5.metric("Current Market Cap", fmt_money(metrics["Current Market Cap"]))
-c6.metric("Current Revenue (TTM)", fmt_money(metrics["Current Revenue TTM"]))
-c7.metric("Growth Gap", fmt_pct(metrics["Growth Gap"]))
-years = metrics["Years to Normalise Multiple"]
-years_display = "Already normalised" if years == 0 else ("∞ (no growth)" if years == np.inf else (f"{years:.1f} yrs" if years == years else "N/A"))
-c8.metric("Years to Normalise Multiple", years_display)
+        if annual_rev_row is not None:
+            annual_series = pd.to_numeric(financials.loc[annual_rev_row], errors="coerce").dropna().sort_index()
+            if annual_series.empty:
+                annual_series = None
 
-st.caption(f"Forward source: {metrics['Forward Source Pipeline']}")
+        if quarterly_series is not None and annual_series is not None:
+            cutoff = quarterly_series.index.min()
+            rev_series = pd.concat([annual_series[annual_series.index < cutoff], quarterly_series]).sort_index()
+            cadence = "quarterly"
+        elif quarterly_series is not None:
+            rev_series, cadence = quarterly_series, "quarterly"
+        elif annual_series is not None:
+            rev_series, cadence = annual_series, "annual"
 
-st.divider()
+        if cadence is None:
+            # Total hard fallback if financial tables fail completely.
+            try:
+                info = self.stock.info or {}
+            except Exception as e:
+                info = {}
+                self._fetch_errors["info"] = f"{type(e).__name__}: {str(e)[:120]}"
+            fallback_value = info.get("totalRevenue")
+            if fallback_value is None or fallback_value <= 0:
+                errs = getattr(self, "_fetch_errors", {})
+                if financials.empty and quarterly_fin.empty and not info:
+                    cause = ("Yahoo returned NO statement data and an empty info dict "
+                             "(rate-limit / network / blocked request, not a parsing problem). "
+                             f"Fetch errors: {errs or 'none raised'}.")
+                else:
+                    cause = (
+                        "Statements loaded but no revenue row was recognized. "
+                        f"annual labels={[str(x) for x in financials.index[:12]]}, "
+                        f"quarterly labels={[str(x) for x in quarterly_fin.index[:12]]}. "
+                        f"Fetch errors: {errs or 'none'}."
+                    )
+                raise ValueError(
+                    f"{self.ticker}: No usable revenue data from financials, "
+                    f"quarterly_financials, or info['totalRevenue']. {cause}"
+                )
+            # Build with a tz-naive timestamp; _align_index_tz will reconcile
+            # it against hist's own tz below, whatever that is.
+            naive_ts = pd.Timestamp(hist.index.max()).tz_localize(None)
+            rev_series = pd.Series([float(fallback_value)], index=[naive_ts])
+            cadence = "single_point"
 
-# ----------------------------------------------------------------------
-# P/S history chart
-# ----------------------------------------------------------------------
+        rev_series = self._align_index_tz(rev_series, hist.index.tz)
 
-st.subheader("Historical P/S Ratio")
+        df_data = pd.DataFrame(index=hist.index)
+        df_data["Close"] = hist["Close"]
 
-ps_series = df_data["PS_Ratio"].replace([np.inf, -np.inf], np.nan).dropna()
+        # yfinance frequently appends a trailing "phantom" row for the current
+        # calendar day before that day's price actually posts (a date-rollover
+        # artifact driven by the caller's local timezone vs. the exchange's own
+        # session clock). That row has NaN OHLC. Left in place, it becomes the
+        # df_data.iloc[-1] row that downstream code treats as "today", giving a
+        # NaN Close -> NaN Market_Cap even though real data exists one row back.
+        # Drop any row with no Close so the true last trading day is what
+        # "current" actually refers to everywhere below.
+        df_data = df_data.dropna(subset=["Close"])
+        if df_data.empty:
+            raise ValueError(
+                f"{self.ticker}: No valid (non-NaN) closing prices found in history."
+            )
 
-if ps_series.empty:
-    st.info("No valid historical P/S series is available to chart for this ticker.")
-else:
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=ps_series.index, y=ps_series.values,
-        mode="lines", name="P/S Ratio", line=dict(width=2),
-    ))
-    fig.add_hline(
-        y=metrics["Historical Median P/S"], line_dash="dot",
-        annotation_text="Median", annotation_position="top left",
-    )
-    fig.add_hline(
-        y=metrics["Historical 75th Percentile P/S"], line_dash="dash",
-        annotation_text="75th pct", annotation_position="top left",
-    )
-    fig.add_hline(
-        y=metrics["Historical 90th Percentile P/S"], line_dash="dashdot",
-        annotation_text="90th pct", annotation_position="top left",
-    )
-    fig.add_hline(
-        y=metrics["Current P/S"], line_color="red",
-        annotation_text="Current", annotation_position="bottom left",
-    )
-    fig.update_layout(
-        height=420,
-        margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="P/S Ratio",
-        xaxis_title=None,
-        showlegend=False,
-    )
-    st.plotly_chart(fig, use_container_width=True)
+        info = self.stock.info or {}
+        shares_outstanding = info.get("sharesOutstanding")
+        # NOTE: bool(np.nan) is True, so a plain truthy check ("if shares_outstanding:")
+        # would treat a NaN sharesOutstanding value (a real thing yfinance returns for
+        # some tickers, especially ADRs) as valid, silently multiplying Close * NaN and
+        # producing an entirely-NaN Market_Cap column. Guard explicitly against that.
+        shares_outstanding_valid = (
+            shares_outstanding is not None
+            and not (isinstance(shares_outstanding, float) and np.isnan(shares_outstanding))
+            and shares_outstanding > 0
+        )
 
-st.divider()
+        if shares_outstanding_valid:
+            df_data["Market_Cap"] = df_data["Close"] * shares_outstanding
+            market_cap_confidence = "high"
+        else:
+            market_cap_now = info.get("marketCap")
+            market_cap_now_valid = (
+                market_cap_now is not None
+                and not (isinstance(market_cap_now, float) and np.isnan(market_cap_now))
+                and market_cap_now > 0
+            )
+            if not market_cap_now_valid:
+                raise ValueError(
+                    f"{self.ticker}: Unable to determine shares outstanding or "
+                    f"market cap from info; cannot compute P/S history."
+                )
+            # Do NOT flatten the whole 5y history to today's market cap -
+            # that fabricates a P/S history that never existed. Only the
+            # most recent observation is trustworthy here.
+            df_data["Market_Cap"] = np.nan
+            df_data.loc[df_data.index[-1], "Market_Cap"] = float(market_cap_now)
+            market_cap_confidence = "low"
 
-# ----------------------------------------------------------------------
-# Raw metrics / data
-# ----------------------------------------------------------------------
+        # Forward-fill revenue steps daily, but do NOT back-fill: rows
+        # before the first known revenue print have no real TTM revenue
+        # and should be dropped rather than fabricated.
+        # rev_series sits on fiscal period-end dates (often weekends/holidays)
+        # that never appear verbatim in the trading-day index, so an exact-label
+        # join can leave every row NaN. reindex(method="ffill") is an as-of
+        # lookup: each trading day takes the latest print at or before it.
+        rev_series = rev_series.sort_index()
+        df_data["Revenue_TTM"] = rev_series.reindex(df_data.index, method="ffill")
+        df_data = df_data.dropna(subset=["Revenue_TTM"])
 
-with st.expander("Raw metrics"):
-    metrics_df = pd.DataFrame(
-        [(k, v) for k, v in metrics.items()],
-        columns=["Metric", "Value"],
-    )
-    st.dataframe(metrics_df, use_container_width=True, hide_index=True)
+        if df_data.empty:
+            raise ValueError(
+                f"{self.ticker}: No overlapping price/revenue history remained "
+                f"after alignment; cannot compute P/S ratios."
+            )
 
-with st.expander("Underlying price / revenue data (tail)"):
-    st.dataframe(df_data.tail(50), use_container_width=True)
+        df_data["PS_Ratio"] = df_data["Market_Cap"] / df_data["Revenue_TTM"]
 
-st.caption(
-    "Data sourced from Yahoo Finance via yfinance. Estimates and classifications "
-    "are for informational purposes only and are not investment advice."
-)
+        df_data.attrs["revenue_cadence"] = cadence
+        df_data.attrs["market_cap_confidence"] = market_cap_confidence
+        return df_data
+
+    # ------------------------------------------------------------------
+    # Forward revenue estimation
+    # ------------------------------------------------------------------
+
+    def fetch_analyst_revenue_estimate(self) -> dict:
+        """Priority 1: Parses institutional analyst forward expectations."""
+        candidate_names = ["get_revenue_estimate", "revenue_estimate"]
+        for name in candidate_names:
+            df = self._safe_get_df(name)
+            if df.empty:
+                continue
+
+            df_clean = df.copy()
+            df_clean.columns = [str(c).lower() for c in df_clean.columns]
+
+            avg_col = next((c for c in df_clean.columns if "avg" in c or "average" in c), None)
+            if not avg_col:
+                continue
+
+            selected_idx = self._select_forward_revenue_row(df_clean.index)
+            if selected_idx is None:
+                continue
+
+            val = self._parse_estimate_number(df_clean.loc[selected_idx, avg_col])
+            if not np.isnan(val) and val > 0:
+                return {"forward_revenue": val, "source": f"Yahoo analyst estimate row: {selected_idx}"}
+
+        return {"forward_revenue": np.nan, "source": "No automated analyst revenue estimate available"}
+
+    def estimate_historical_revenue_growth(self, df_data: pd.DataFrame) -> dict:
+        """Priority 2-4: Multi-tier fallback calculations from realized data trends."""
+        revenue = df_data["Revenue_TTM"].replace([np.inf, -np.inf], np.nan).dropna()
+        if revenue.empty:
+            return {"growth_estimate": np.nan, "source": "No historical data footprint available"}
+
+        revenue_unique = revenue[~revenue.index.duplicated(keep="last")]
+        revenue_unique = revenue_unique[revenue_unique != revenue_unique.shift(1)].dropna()
+
+        if len(revenue_unique) < 2:
+            return {"growth_estimate": np.nan, "source": "Insufficient historical distinct observations"}
+
+        cadence = df_data.attrs.get("revenue_cadence", "unknown")
+
+        latest_date = revenue_unique.index.max()
+        current_revenue = revenue_unique.iloc[-1]
+        growth_inputs = []
+        source_parts = []
+
+        # 1Y TTM Growth
+        one_yr = latest_date - pd.DateOffset(years=1)
+        rev_1y = revenue_unique[revenue_unique.index <= one_yr]
+        if not rev_1y.empty and rev_1y.iloc[-1] > 0:
+            g_1y = (current_revenue / rev_1y.iloc[-1]) - 1
+            growth_inputs.append((g_1y, 0.50))
+            source_parts.append(f"1Y Trailing Realized: {g_1y:.1%}")
+
+        # 2Y CAGR
+        two_yr = latest_date - pd.DateOffset(years=2)
+        rev_2y = revenue_unique[revenue_unique.index <= two_yr]
+        if not rev_2y.empty and rev_2y.iloc[-1] > 0:
+            g_2y = (current_revenue / rev_2y.iloc[-1]) ** 0.5 - 1
+            growth_inputs.append((g_2y, 0.30))
+            source_parts.append(f"2Y Realized CAGR: {g_2y:.1%}")
+
+        # Recent Momentum - cadence-aware window.
+        # Quarterly TTM data: last 4 steps approximate ~1 year of momentum.
+        # Annual data: 4 steps would span ~4 years, which is not "recent"
+        # momentum at all, so use a much shorter window (and only if
+        # there's enough data to make it meaningful).
+        if cadence == "quarterly":
+            window = 4
+        elif cadence == "annual":
+            window = 2
+        else:
+            window = 4  # unknown cadence: keep prior default behavior
+
+        if len(revenue_unique) >= window + 1 and window >= 2:
+            g_mom = revenue_unique.pct_change().tail(window).median()
+            if not np.isnan(g_mom):
+                growth_inputs.append((g_mom, 0.20))
+                source_parts.append(f"Recent Momentum ({cadence}, window={window}): {g_mom:.1%}")
+
+        if not growth_inputs:
+            return {"growth_estimate": np.nan, "source": "No historical pipeline inputs valid"}
+
+        blended = sum(g * w for g, w in growth_inputs) / sum(w for _, w in growth_inputs)
+        clipped = float(np.clip(blended, *self.GROWTH_CLIP_BOUNDS))
+        return {"growth_estimate": clipped, "source": " | ".join(source_parts)}
+
+    # ------------------------------------------------------------------
+    # Execution
+    # ------------------------------------------------------------------
+
+    def execute(self, df_data: pd.DataFrame = None) -> dict:
+        """
+        Runs the complete forward calculations.
+        If df_data is passed, it extracts metrics contextually.
+        If df_data is None, it triggers standalone data hydration.
+        """
+        if df_data is None:
+            df_data = self.hydrate_standalone_data()
+
+        if "Revenue_TTM" not in df_data.columns or "Market_Cap" not in df_data.columns:
+            raise ValueError(
+                f"{self.ticker}: df_data must contain 'Revenue_TTM' and 'Market_Cap' columns."
+            )
+
+        market_cap_confidence = df_data.attrs.get("market_cap_confidence", "unknown")
+
+        ps_series = df_data["PS_Ratio"].replace([np.inf, -np.inf], np.nan).dropna() \
+            if "PS_Ratio" in df_data.columns else \
+            (df_data["Market_Cap"] / df_data["Revenue_TTM"]).replace([np.inf, -np.inf], np.nan).dropna()
+
+        current_revenue = float(df_data["Revenue_TTM"].iloc[-1])
+        current_market_cap = float(df_data["Market_Cap"].iloc[-1])
+
+        if current_revenue <= 0:
+            raise ValueError(
+                f"{self.ticker}: Current TTM revenue is non-positive ({current_revenue}); "
+                f"valuation-burden math is undefined for this ticker."
+            )
+        if current_market_cap <= 0 or np.isnan(current_market_cap):
+            raise ValueError(
+                f"{self.ticker}: Current market cap is missing or non-positive; "
+                f"cannot compute current P/S."
+            )
+
+        current_ps = float(current_market_cap / current_revenue)
+
+        # Baseline Multiple Extraction
+        anchor_confidence = "high"
+        if ps_series.empty:
+            median_ps = np.nan
+            p75_ps = np.nan
+            p90_ps = np.nan
+            current_percentile = np.nan
+            anchor_confidence = "none"
+        else:
+            median_ps = float(ps_series.median())
+            p75_ps = float(ps_series.quantile(0.75))
+            p90_ps = float(ps_series.quantile(0.90))
+            current_percentile = float((ps_series <= current_ps).mean() * 100)
+            if len(ps_series) < self.MIN_VALID_PS_OBSERVATIONS or market_cap_confidence == "low":
+                anchor_confidence = "low"
+
+        # Target Assignment Anchor Logic
+        target_ps = p75_ps if self.is_core else median_ps
+        target_label = "75th Percentile Scarcity Anchor" if self.is_core else "Historical Median Tactical Anchor"
+
+        # Automated Cascade Data Pulls
+        analyst = self.fetch_analyst_revenue_estimate()
+        if not np.isnan(analyst["forward_revenue"]):
+            forward_revenue = analyst["forward_revenue"]
+            # Clip analyst-derived growth to the same bounds as the
+            # historical fallback so a garbled/outlier estimate can't
+            # blow out downstream math unchecked.
+            forward_growth = float(
+                np.clip((forward_revenue / current_revenue) - 1, *self.GROWTH_CLIP_BOUNDS)
+            )
+            # Recompute forward_revenue from the clipped growth so the two
+            # stay internally consistent even if clipping engaged.
+            forward_revenue = current_revenue * (1 + forward_growth)
+            forward_source = f"Analyst Pipeline -> {analyst['source']}"
+            forward_confidence = "High / Analyst Estimate Available"
+        else:
+            hist_growth = self.estimate_historical_revenue_growth(df_data)
+            forward_growth = hist_growth["growth_estimate"]
+            if np.isnan(forward_growth):
+                forward_growth = 0.0
+                forward_source = "Neutralized Baseline Fallback (Zero Visibility)"
+                forward_confidence = "Low / Forward Data Unavailable"
+            else:
+                forward_growth = float(forward_growth)
+                forward_source = f"Historical Pipeline Fallback -> {hist_growth['source']}"
+                forward_confidence = "Medium / Historical Trend Fallback"
+
+            forward_revenue = current_revenue * (1 + forward_growth)
+
+        # Mathematical Valuation Burden Extractions
+        forward_ps = float(current_market_cap / forward_revenue) if forward_revenue > 0 else np.nan
+        required_revenue = float(current_market_cap / target_ps) if target_ps and target_ps > 0 else np.nan
+        required_growth = float((required_revenue / current_revenue) - 1) if not np.isnan(required_revenue) else np.nan
+        growth_gap = float(required_growth - forward_growth) if not np.isnan(required_growth) else np.nan
+
+        # Years to Normalize Calculations
+        if np.isnan(required_revenue) or required_revenue <= 0:
+            years_to_normalise = np.nan
+        elif required_revenue <= current_revenue:
+            years_to_normalise = 0.0
+        elif forward_growth <= 0:
+            years_to_normalise = np.inf
+        else:
+            try:
+                years_to_normalise = float(np.log(required_revenue / current_revenue) / np.log(1 + forward_growth))
+            except Exception:
+                years_to_normalise = np.nan
+
+        # Continuous Score Compilation Engine (0-100 max points allocation)
+        score = 0.0
+        if not np.isnan(current_percentile):
+            score += min(max((current_percentile - 50) / 50, 0), 1) * 25
+        if not np.isnan(required_growth):
+            score += min(max(required_growth, 0) / 1.00, 1) * 25
+        if not np.isnan(growth_gap):
+            score += min(max(growth_gap, 0) / 0.50, 1) * 25
+        if not np.isnan(forward_ps) and target_ps and target_ps > 0:
+            score += min(max(((forward_ps / target_ps) - 1), 0) / 1.00, 1) * 25
+
+        # Posture Status Formatting
+        if score >= 75:
+            status = "🔴 Priced-for-Perfection Risk"
+        elif score >= 55:
+            status = "🟠 High Execution Burden"
+        elif score >= 35:
+            status = "🟡 Execution-Dependent Premium"
+        else:
+            status = "✅ Forward Expectations Manageable"
+
+        self.metrics = {
+            "Current Revenue TTM": current_revenue,
+            "Current Market Cap": current_market_cap,
+            "Current P/S": current_ps,
+            "Historical Median P/S": median_ps,
+            "Historical 75th Percentile P/S": p75_ps,
+            "Historical 90th Percentile P/S": p90_ps,
+            "Forward Revenue Estimate": forward_revenue,
+            "Forward Revenue Growth Estimate": forward_growth,
+            "Forward P/S": forward_ps,
+            "Required Revenue to Normalise Valuation": required_revenue,
+            "Required Revenue Growth": required_growth,
+            "Growth Gap": growth_gap,
+            "Years to Normalise Multiple": years_to_normalise,
+            "Expectations Burden Score": score,
+            "Expectations Classification": status,
+            "Forward Confidence": forward_confidence,
+            "Forward Source Pipeline": forward_source,
+            "Target Multiple Value": target_ps,
+            "Target Multiple Label": target_label,
+            "Valuation Anchor Confidence": anchor_confidence,
+            "Valuation Anchor Observation Count": int(len(ps_series)),
+            "Revenue Data Cadence": df_data.attrs.get("revenue_cadence", "unknown"),
+        }
+        return self.metrics
