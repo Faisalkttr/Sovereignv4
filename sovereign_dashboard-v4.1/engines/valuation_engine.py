@@ -63,13 +63,15 @@ KEY DESIGN POINTS
 
 """
 
+import re
+
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
 
-MODEL_VERSION = "v4.2-Sector-Valuation"
+MODEL_VERSION = "v4.2.1-Sector-Valuation"
 
 STATUS_LEGEND = {
     "💎 Value Zone": "Valuation is materially below historical range by multiple metrics.",
@@ -369,24 +371,48 @@ def _normalize_datetime_index(obj):
     return out
 
 
-def _safe_get_df(stock, attr_name):
+# yfinance has renamed several statement accessors across versions; try each
+# alias before declaring a statement empty.
+_STATEMENT_ALIASES = {
+    "financials": ["financials", "income_stmt"],
+    "quarterly_financials": ["quarterly_financials", "quarterly_income_stmt"],
+    "balance_sheet": ["balance_sheet", "balancesheet"],
+    "quarterly_balance_sheet": ["quarterly_balance_sheet", "quarterly_balancesheet"],
+    "cashflow": ["cashflow", "cash_flow"],
+}
+
+
+def _safe_get_df(stock, attr_name, errors=None):
     """
-    Safely extracts a DataFrame from volatile yfinance endpoints.
+    Safely extracts a DataFrame from volatile yfinance endpoints, trying known
+    aliases. If `errors` (a dict) is given, real failures (rate limit /
+    network) are recorded in it so callers can say WHY a statement is empty.
     """
-    try:
-        attr = getattr(stock, attr_name)
-        result = attr() if callable(attr) else attr
-        if isinstance(result, pd.DataFrame):
-            return result
-    except Exception:
-        pass
+    for name in _STATEMENT_ALIASES.get(attr_name, [attr_name]):
+        try:
+            attr = getattr(stock, name)
+            result = attr() if callable(attr) else attr
+            if isinstance(result, pd.DataFrame) and not result.empty:
+                return result
+        except AttributeError:
+            continue
+        except Exception as e:
+            if errors is not None:
+                errors[attr_name] = f"{type(e).__name__}: {str(e)[:120]}"
 
     return pd.DataFrame()
+
+
+def _norm_label(label):
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
 
 
 def _first_present(df, candidates):
     """
     Returns the first row label from candidates that exists in df.index.
+    Exact match first, then a case/space/punctuation-insensitive match, so
+    "Total Revenues" / "total_revenue" / "OperatingIncome" style variations
+    from Yahoo's Morningstar-based statements still resolve.
     """
     if df is None or df.empty:
         return None
@@ -394,6 +420,15 @@ def _first_present(df, candidates):
     for label in candidates:
         if label in df.index:
             return label
+
+    norm_map = {}
+    for existing in df.index:
+        norm_map.setdefault(_norm_label(existing), existing)
+
+    for label in candidates:
+        hit = norm_map.get(_norm_label(label))
+        if hit is not None:
+            return hit
 
     return None
 
@@ -755,15 +790,45 @@ def _merge_point_in_time_onto_daily(df_daily, history_series, column_name, lag_d
 # Revenue builder for P/S model
 # ----------------------------------------------------------------------
 
+_REVENUE_CANDIDATES = [
+    "Total Revenue", "TotalRevenue", "Total Revenues", "Revenue", "Revenues",
+    "Net Revenue", "Net Sales", "Total Net Sales", "Sales", "Operating Revenue",
+    "Total Operating Revenue",
+]
+_REVENUE_EXCLUDE = (
+    "cost", "expense", "growth", "pershare", "margin", "deferred", "unearned",
+    "receivable", "interest", "gain", "loss", "tax", "percent", "other",
+    "forecast", "estimate", "income",
+)
+
+
 def _find_revenue_row(fin_df):
+    """
+    Best total-revenue row label, or None. Exact/normalized candidate match
+    first; then any label that reads as a TOTAL revenue/sales line (not a
+    cost/growth/per-share/etc. line), choosing the largest latest value. A lone
+    component line (e.g. "Product Revenue") is deliberately NOT accepted -- it
+    would silently understate revenue and give a wrong ratio.
+    """
     if fin_df is None or fin_df.empty:
         return None
 
-    for candidate in ["Total Revenue", "TotalRevenue", "Revenue"]:
-        if candidate in fin_df.index:
-            return candidate
+    label = _first_present(fin_df, _REVENUE_CANDIDATES)
+    if label is not None and fin_df.loc[label].dropna().shape[0] > 0:
+        return label
 
-    return None
+    best, best_val = None, -np.inf
+    for lbl in fin_df.index:
+        n = _norm_label(lbl)
+        if ("revenue" in n or "sales" in n) and "total" in n and not any(x in n for x in _REVENUE_EXCLUDE):
+            row = pd.to_numeric(fin_df.loc[lbl], errors="coerce").dropna()
+            if row.empty:
+                continue
+            val = float(row.sort_index().iloc[-1])
+            if val > best_val:
+                best, best_val = lbl, val
+
+    return best
 
 
 def _classify_frequency(series):
@@ -819,7 +884,16 @@ def _build_revenue_ttm(quarterly, annual, fx_series):
         df_rev_a = df_rev_a.dropna()
 
     if df_rev_q.empty and df_rev_a.empty:
-        return None, None, "Corporate revenue matrix logs completely empty across known filing timelines."
+        if quarterly.empty and annual.empty:
+            why = ("Yahoo returned no income-statement data (rate-limit / network / blocked "
+                   "request, not a parsing problem)")
+        else:
+            why = ("statements loaded but no total-revenue row was recognized; "
+                   f"annual labels={[str(x) for x in annual.index[:12]]}, "
+                   f"quarterly labels={[str(x) for x in quarterly.index[:12]]}")
+        return None, None, (
+            f"Corporate revenue matrix logs completely empty across known filing timelines -- {why}."
+        )
 
     elif not df_rev_q.empty and not df_rev_a.empty:
         q_start = df_rev_q.index.min()
@@ -979,7 +1053,8 @@ def _get_fundamentals(income, balance, cashflow, fx_series, quarterly=None, look
     """
     quarterly = quarterly if quarterly is not None else pd.DataFrame()
 
-    ebit_candidates = ["EBIT", "Operating Income", "OperatingIncome"]
+    ebit_candidates = ["EBIT", "Operating Income", "OperatingIncome",
+                       "Total Operating Profit/Loss", "Total Operating Profit Loss"]
     ebitda_candidates = ["EBITDA"]
 
     # EBIT -- prefer TTM, then latest/robust-lagged annual
@@ -1436,10 +1511,38 @@ def sovereign_allocation_engine(
 # Core v4.2 data pipeline
 # ----------------------------------------------------------------------
 
+class _ValuationFetchError(Exception):
+    """Carries a failed fetch out of the cached function so st.cache_data does NOT store it."""
+
+    def __init__(self, result):
+        super().__init__(result[1])
+        self.result = result
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
+def _cached_valuation_v2(ticker, years):
+    # st.cache_data stores return values, never exceptions. This pipeline
+    # returns (None, "error", ...) on failure, so one transient Yahoo hiccup
+    # (rate limit, empty statements) used to be cached for 24h and replayed on
+    # every call. Raising on failure keeps errors out of the cache so the next
+    # call retries.
+    result = _build_valuation_v2(ticker, years)
+    if result[0] is None:
+        raise _ValuationFetchError(result)
+    return result
+
+
 def get_hardened_valuation_data_v2(ticker, years):
+    """Public v2 API (unchanged 6-tuple); successes are cached 24h, failures are not."""
+    try:
+        return _cached_valuation_v2(ticker, years)
+    except _ValuationFetchError as e:
+        return e.result
+
+
+def _build_valuation_v2(ticker, years):
     """
-    Sovereign Valuation Engine v4.2 data pipeline.
+    Sovereign Valuation Engine v4.2 data pipeline (uncached builder).
 
     Builds a sector-appropriate Valuation_Ratio series.
 
@@ -1607,8 +1710,9 @@ def get_hardened_valuation_data_v2(ticker, years):
         # ------------------------------------------------------------------
         # Financial statements
         # ------------------------------------------------------------------
-        income = _safe_get_df(stock, "financials")
-        quarterly = _safe_get_df(stock, "quarterly_financials")
+        fetch_errors = {}
+        income = _safe_get_df(stock, "financials", fetch_errors)
+        quarterly = _safe_get_df(stock, "quarterly_financials", fetch_errors)
         balance = _safe_get_df(stock, "balance_sheet")
         quarterly_balance = _safe_get_df(stock, "quarterly_balance_sheet")
         cashflow = _safe_get_df(stock, "cashflow")
@@ -1627,6 +1731,8 @@ def get_hardened_valuation_data_v2(ticker, years):
             )
 
             if revenue_error:
+                if fetch_errors:
+                    revenue_error = f"{revenue_error} Fetch errors: {fetch_errors}"
                 return (
                     None,
                     revenue_error,
