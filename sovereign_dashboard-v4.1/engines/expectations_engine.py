@@ -2,6 +2,65 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+import re
+
+# ----------------------------------------------------------------------
+# Revenue-row resolution (tolerant of Yahoo/Morningstar label changes)
+# ----------------------------------------------------------------------
+# Yahoo is migrating its Financials tab to a Morningstar dataset whose line
+# items are renamed/split (e.g. "Operating Income" -> "Total Operating
+# Profit/Loss", revenue broken into components). An exact-match lookup on
+# "Total Revenue" then finds nothing and every downstream engine reports
+# "no usable revenue data" even though the statement itself loaded fine.
+_REVENUE_CANDIDATES = [
+    "Total Revenue", "Total Revenues", "Revenue", "Revenues", "Net Revenue",
+    "Net Sales", "Total Net Sales", "Sales", "Net Sales Revenue",
+    "Operating Revenue", "Total Operating Revenue",
+]
+_REVENUE_EXCLUDE = (
+    "cost", "expense", "growth", "pershare", "margin", "deferred", "unearned",
+    "receivable", "interest", "gain", "loss", "tax", "percent", "other",
+    "forecast", "estimate", "income",
+)
+
+
+def _norm_label(label) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
+
+
+def find_revenue_row(fin_df):
+    """
+    Returns the index label of the best total-revenue row in a yfinance
+    statement DataFrame, or None. Order: exact (normalized) candidates first,
+    then any label containing 'total' + 'revenue'/'sales' that isn't a cost/growth/
+    per-share/etc. line, choosing the one with the largest latest value
+    (components can't exceed the total).
+    """
+    if fin_df is None or fin_df.empty:
+        return None
+
+    norm_map = {_norm_label(lbl): lbl for lbl in fin_df.index}
+    for cand in _REVENUE_CANDIDATES:
+        lbl = norm_map.get(_norm_label(cand))
+        if lbl is not None and fin_df.loc[lbl].dropna().shape[0] > 0:
+            return lbl
+
+    best, best_val = None, -np.inf
+    for lbl in fin_df.index:
+        n = _norm_label(lbl)
+        # Only accept labels that read as a TOTAL. A lone component line
+        # (e.g. "Product Revenue") would silently understate revenue and
+        # produce a wrong P/S, which is worse than falling through to
+        # info['totalRevenue'].
+        if ("revenue" in n or "sales" in n) and "total" in n and not any(x in n for x in _REVENUE_EXCLUDE):
+            row = pd.to_numeric(fin_df.loc[lbl], errors="coerce").dropna()
+            if row.empty:
+                continue
+            val = float(row.sort_index().iloc[-1])
+            if val > best_val:
+                best, best_val = lbl, val
+    return best
+
 
 class SovereignExpectationsEngine:
     """
@@ -90,15 +149,30 @@ class SovereignExpectationsEngine:
                 return np.nan
         return np.nan
 
+    _STATEMENT_ALIASES = {
+        "financials": ["financials", "income_stmt", "get_income_stmt"],
+        "quarterly_financials": ["quarterly_financials", "quarterly_income_stmt"],
+    }
+
     def _safe_get_df(self, attr_name: str) -> pd.DataFrame:
-        """Safely extracts DataFrames from volatile yfinance endpoints."""
-        try:
-            attr = getattr(self.stock, attr_name)
-            result = attr() if callable(attr) else attr
-            if isinstance(result, pd.DataFrame):
-                return result
-        except Exception:
-            pass
+        """
+        Safely extracts DataFrames from volatile yfinance endpoints. Tries
+        known aliases (yfinance has renamed these across versions) and
+        remembers the last exception so callers can report WHY a frame is
+        empty (rate-limit/network) instead of just "no data".
+        """
+        if not hasattr(self, "_fetch_errors"):
+            self._fetch_errors = {}
+        for name in self._STATEMENT_ALIASES.get(attr_name, [attr_name]):
+            try:
+                attr = getattr(self.stock, name)
+                result = attr() if callable(attr) else attr
+                if isinstance(result, pd.DataFrame) and not result.empty:
+                    return result
+            except AttributeError:
+                continue  # alias not present in this yfinance version
+            except Exception as e:
+                self._fetch_errors[attr_name] = f"{type(e).__name__}: {str(e)[:120]}"
         return pd.DataFrame()
 
     def _align_index_tz(self, series: pd.Series, reference_tz) -> pd.Series:
@@ -183,13 +257,8 @@ class SovereignExpectationsEngine:
         financials = self._safe_get_df("financials")
         quarterly_fin = self._safe_get_df("quarterly_financials")
 
-        rev_labels = ["Total Revenue", "TotalRevenue", "Revenue"]
-        quarterly_rev_row = next(
-            (r for r in rev_labels if not quarterly_fin.empty and r in quarterly_fin.index), None
-        )
-        annual_rev_row = next(
-            (r for r in rev_labels if not financials.empty and r in financials.index), None
-        )
+        quarterly_rev_row = find_revenue_row(quarterly_fin)
+        annual_rev_row = find_revenue_row(financials)
 
         # NOTE: yfinance's free `quarterly_financials` endpoint typically only
         # exposes the trailing ~4-5 reported quarters, not the full 5y window
@@ -207,7 +276,7 @@ class SovereignExpectationsEngine:
 
         if quarterly_rev_row is not None:
             quarterly_series = (
-                quarterly_fin.loc[quarterly_rev_row]
+                pd.to_numeric(quarterly_fin.loc[quarterly_rev_row], errors="coerce")
                 .dropna()
                 .sort_index()
                 .rolling(window=4)
@@ -218,7 +287,7 @@ class SovereignExpectationsEngine:
                 quarterly_series = None
 
         if annual_rev_row is not None:
-            annual_series = financials.loc[annual_rev_row].dropna().sort_index()
+            annual_series = pd.to_numeric(financials.loc[annual_rev_row], errors="coerce").dropna().sort_index()
             if annual_series.empty:
                 annual_series = None
 
@@ -236,12 +305,28 @@ class SovereignExpectationsEngine:
 
         if cadence is None:
             # Total hard fallback if financial tables fail completely.
-            info = self.stock.info or {}
+            try:
+                info = self.stock.info or {}
+            except Exception as e:
+                info = {}
+                self._fetch_errors["info"] = f"{type(e).__name__}: {str(e)[:120]}"
             fallback_value = info.get("totalRevenue")
             if fallback_value is None or fallback_value <= 0:
+                errs = getattr(self, "_fetch_errors", {})
+                if financials.empty and quarterly_fin.empty and not info:
+                    cause = ("Yahoo returned NO statement data and an empty info dict "
+                             "(rate-limit / network / blocked request, not a parsing problem). "
+                             f"Fetch errors: {errs or 'none raised'}.")
+                else:
+                    cause = (
+                        "Statements loaded but no revenue row was recognized. "
+                        f"annual labels={[str(x) for x in financials.index[:12]]}, "
+                        f"quarterly labels={[str(x) for x in quarterly_fin.index[:12]]}. "
+                        f"Fetch errors: {errs or 'none'}."
+                    )
                 raise ValueError(
                     f"{self.ticker}: No usable revenue data from financials, "
-                    f"quarterly_financials, or info['totalRevenue']."
+                    f"quarterly_financials, or info['totalRevenue']. {cause}"
                 )
             # Build with a tz-naive timestamp; _align_index_tz will reconcile
             # it against hist's own tz below, whatever that is.
