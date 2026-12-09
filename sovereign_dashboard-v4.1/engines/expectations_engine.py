@@ -161,19 +161,42 @@ class SovereignExpectationsEngine:
         known aliases (yfinance has renamed these across versions) and
         remembers the last exception so callers can report WHY a frame is
         empty (rate-limit/network) instead of just "no data".
+
+        yfinance >= 1.x defaults to config.debug.hide_exceptions = True: a
+        failed statement fetch is only LOGGED and an empty DataFrame comes
+        back, which is indistinguishable from "this ticker has no revenue".
+        That is exactly how a Yahoo-side block looks like a data problem. We
+        turn the real exception back on for the duration of this call (and
+        restore it afterwards) so the true cause lands in self._fetch_errors.
         """
         if not hasattr(self, "_fetch_errors"):
             self._fetch_errors = {}
-        for name in self._STATEMENT_ALIASES.get(attr_name, [attr_name]):
-            try:
-                attr = getattr(self.stock, name)
-                result = attr() if callable(attr) else attr
-                if isinstance(result, pd.DataFrame) and not result.empty:
-                    return result
-            except AttributeError:
-                continue  # alias not present in this yfinance version
-            except Exception as e:
-                self._fetch_errors[attr_name] = f"{type(e).__name__}: {str(e)[:120]}"
+
+        dbg, prev = None, None
+        try:
+            dbg = yf.config.debug
+            prev = dbg.hide_exceptions
+            dbg.hide_exceptions = False
+        except Exception:
+            dbg = None  # older yfinance without config API
+
+        try:
+            for name in self._STATEMENT_ALIASES.get(attr_name, [attr_name]):
+                try:
+                    attr = getattr(self.stock, name)
+                    result = attr() if callable(attr) else attr
+                    if isinstance(result, pd.DataFrame) and not result.empty:
+                        return result
+                except AttributeError:
+                    continue  # alias not present in this yfinance version
+                except Exception as e:
+                    self._fetch_errors[attr_name] = f"{type(e).__name__}: {str(e)[:160]}"
+        finally:
+            if dbg is not None:
+                try:
+                    dbg.hide_exceptions = prev
+                except Exception:
+                    pass
         return pd.DataFrame()
 
     def _get_info(self) -> dict:
