@@ -30,12 +30,14 @@ silently producing a misleading number -- see `sector_caveat` in
 `compute_quality_score`'s return dict.
 """
 
+import re
+
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-MODEL_VERSION = "v1.0"
+MODEL_VERSION = "v1.1"
 
 QUALITY_STATUS_LEGEND = {
     "🟢 Fortress Quality": "High capital efficiency, strong margins, low leverage, minimal dilution.",
@@ -143,14 +145,110 @@ def classify_quality(score):
         return "🔴 Fragile Quality"
 
 
+def _norm_label(label):
+    return re.sub(r"[^a-z0-9]", "", str(label).lower())
+
+
 def _first_present(df, candidates):
-    """Returns the first row label from `candidates` that exists in df.index, else None."""
+    """
+    Returns the first row label from `candidates` present in df.index. Exact
+    match first, then a case/space/punctuation-insensitive match, so label
+    variants from Yahoo's Morningstar-based statements still resolve.
+    """
     if df is None or df.empty:
         return None
     for label in candidates:
         if label in df.index:
             return label
+    norm_map = {}
+    for existing in df.index:
+        norm_map.setdefault(_norm_label(existing), existing)
+    for label in candidates:
+        hit = norm_map.get(_norm_label(label))
+        if hit is not None:
+            return hit
     return None
+
+
+_REVENUE_CANDIDATES = [
+    "Total Revenue", "TotalRevenue", "Total Revenues", "Revenue", "Revenues",
+    "Net Revenue", "Net Sales", "Total Net Sales", "Sales", "Operating Revenue",
+    "Total Operating Revenue",
+]
+_REVENUE_EXCLUDE = (
+    "cost", "expense", "growth", "pershare", "margin", "deferred", "unearned",
+    "receivable", "interest", "gain", "loss", "tax", "percent", "other",
+    "forecast", "estimate", "income",
+)
+
+
+def _find_revenue_row(df):
+    """
+    Best total-revenue row label or None: candidate match first, then any label
+    reading as a TOTAL revenue/sales line (largest latest value). A lone
+    component line ("Product Revenue") is deliberately rejected -- it would
+    understate revenue and distort every margin built on it.
+    """
+    if df is None or df.empty:
+        return None
+    label = _first_present(df, _REVENUE_CANDIDATES)
+    if label is not None and df.loc[label].dropna().shape[0] > 0:
+        return label
+    best, best_val = None, -np.inf
+    for lbl in df.index:
+        n = _norm_label(lbl)
+        if ("revenue" in n or "sales" in n) and "total" in n and not any(x in n for x in _REVENUE_EXCLUDE):
+            row = pd.to_numeric(df.loc[lbl], errors="coerce").dropna()
+            if row.empty:
+                continue
+            val = float(row.sort_index().iloc[-1])
+            if val > best_val:
+                best, best_val = lbl, val
+    return best
+
+
+# yfinance has renamed statement accessors across versions; try each alias.
+_STATEMENT_ALIASES = {
+    "financials": ["financials", "income_stmt"],
+    "balance_sheet": ["balance_sheet", "balancesheet"],
+    "cashflow": ["cashflow", "cash_flow"],
+}
+
+
+def _safe_get_statement(stock, attr_name, errors):
+    """
+    Fetches one statement, trying aliases, and records the REAL exception.
+    yfinance >= 1.x defaults to config.debug.hide_exceptions = True, which turns
+    a Yahoo-side failure (429 / timeout / block) into a silently EMPTY frame --
+    indistinguishable from "this ticker has no data". We switch the real
+    exceptions back on for the call and restore the setting afterwards.
+    """
+    dbg, prev = None, None
+    try:
+        dbg = yf.config.debug
+        prev = dbg.hide_exceptions
+        dbg.hide_exceptions = False
+    except Exception:
+        dbg = None  # older yfinance without the config API
+
+    try:
+        for name in _STATEMENT_ALIASES.get(attr_name, [attr_name]):
+            try:
+                result = getattr(stock, name)
+                result = result() if callable(result) else result
+                if isinstance(result, pd.DataFrame) and not result.empty:
+                    return result
+            except AttributeError:
+                continue
+            except Exception as e:
+                errors[attr_name] = f"{type(e).__name__}: {str(e)[:160]}"
+    finally:
+        if dbg is not None:
+            try:
+                dbg.hide_exceptions = prev
+            except Exception:
+                pass
+    return pd.DataFrame()
 
 
 def _latest_value(df, row_label):
@@ -169,8 +267,38 @@ def _prior_year_value(df, row_label):
     return row.iloc[1] if len(row) > 1 else np.nan
 
 
+class _QualityFetchError(Exception):
+    """Carries a failed fetch out of the cached function so st.cache_data does NOT store it."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
 @st.cache_data(ttl=86400)
+def _cached_quality_data(ticker: str):
+    # st.cache_data stores return values, never exceptions. Returning
+    # (None, "error") used to cache a transient Yahoo failure for 24h. Raising
+    # keeps failures out of the cache so the next call retries.
+    metrics, err = _build_quality_data(ticker)
+    if metrics is None:
+        raise _QualityFetchError(err or "Unknown quality data failure.")
+    return metrics, err
+
+
 def get_quality_data(ticker: str):
+    """Public API (unchanged): (metrics | None, error | None). Successes cached 24h, failures are not."""
+    try:
+        return _cached_quality_data(ticker)
+    except _QualityFetchError as e:
+        return None, e.message
+
+
+# keep `get_quality_data.clear()` working for any caller that clears the cache
+get_quality_data.clear = _cached_quality_data.clear
+
+
+def _build_quality_data(ticker: str):
     """
     Fetches annual income statement, balance sheet, and cash flow data and
     derives the five raw quality metrics. Uses annual statements (not TTM)
@@ -185,24 +313,20 @@ def get_quality_data(ticker: str):
     try:
         stock = yf.Ticker(ticker)
 
-        try:
-            income = stock.financials
-        except Exception:
-            income = pd.DataFrame()
-        try:
-            balance = stock.balance_sheet
-        except Exception:
-            balance = pd.DataFrame()
-        try:
-            cashflow = stock.cashflow
-        except Exception:
-            cashflow = pd.DataFrame()
+        fetch_errors = {}
+        income = _safe_get_statement(stock, "financials", fetch_errors)
+        balance = _safe_get_statement(stock, "balance_sheet", fetch_errors)
+        cashflow = _safe_get_statement(stock, "cashflow", fetch_errors)
 
         if income.empty and balance.empty and cashflow.empty:
-            return None, "No annual financial statement data returned for this ticker."
+            return None, (
+                "No annual financial statement data returned for this ticker. "
+                "If fetch errors are listed this is Yahoo throttling/blocking this host "
+                f"(not a data problem). Fetch errors: {fetch_errors or 'none raised'}."
+            )
 
         # --- Revenue & margins ---
-        revenue_row = _first_present(income, ["Total Revenue", "TotalRevenue"])
+        revenue_row = _find_revenue_row(income)
         revenue = _latest_value(income, revenue_row)
 
         gross_profit_row = _first_present(income, ["Gross Profit", "GrossProfit"])
@@ -215,7 +339,8 @@ def get_quality_data(ticker: str):
         gross_margin = gross_profit / revenue if revenue and not np.isnan(gross_profit) and revenue != 0 else np.nan
 
         # --- ROIC ---
-        ebit_row = _first_present(income, ["EBIT", "Operating Income", "OperatingIncome"])
+        ebit_row = _first_present(income, ["EBIT", "Operating Income", "OperatingIncome",
+                                           "Total Operating Profit/Loss", "Total Operating Profit Loss"])
         ebit = _latest_value(income, ebit_row)
 
         tax_row = _first_present(income, ["Tax Provision", "TaxProvision"])
@@ -300,7 +425,13 @@ def get_quality_data(ticker: str):
         }
 
         if all(np.isnan(v) for k, v in metrics.items() if not k.startswith("_")):
-            return None, "All five quality metrics were unresolvable from available statement rows."
+            return None, (
+                "All five quality metrics were unresolvable from available statement rows. "
+                f"income labels={[str(x) for x in income.index[:12]]}, "
+                f"balance labels={[str(x) for x in balance.index[:8]]}, "
+                f"cashflow labels={[str(x) for x in cashflow.index[:8]]}. "
+                f"Fetch errors: {fetch_errors or 'none'}."
+            )
 
         return metrics, None
 
