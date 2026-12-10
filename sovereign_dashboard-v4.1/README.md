@@ -23,6 +23,15 @@ pages/
   6_Portfolio_Engine.py         # NEW: concentration (structural grid) + correlation (chosen ticker set) dashboard
 ```
 
+## Testing
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests
+```
+
+Tests mock Yahoo, so they run offline.
+
 ## Running it
 
 ```bash
@@ -146,3 +155,16 @@ Use the "Verify entire grid" tab any time you edit `structural_grid.py`.
   ceiling rather than a per-ticker entitlement -- narrow each pair to one
   name yourself if that was the intent, or let the Conviction Score rank
   within the layer to decide.
+
+## Changes in this revision
+
+- **Per-ticker sizing fixed.** A layer's weight is a shared ceiling, but `Home.py` used to size every
+  ticker in it at the full ceiling, so suggested dollars summed to ~6x the portfolio. `flatten_universe()`
+  now also returns `target_weight`: the ceiling split across the layer (core 1.0, satellite / light-only
+  0.5, or an explicit `ticker_weights` dict on a layer). Per-ticker weights sum to exactly 100%.
+- Tickers in two layers (FANUY) are aggregated (`aggregate_by_ticker`) instead of the second one being dropped.
+- Removed delisted `CEO`/`CHL` (their live lines `0883.HK`/`0941.HK` were already in the grid); fixed
+  the `GRID` / `GRID.TO` satellite mismatch.
+- Portfolio Engine position limits use `target_weight` and verify the grid sums to 100%.
+- Home.py: failed Yahoo fetches are no longer cached for 30 minutes, CSV export, deployment totals,
+  cache-clear button, and the Macro page's reading is picked up automatically in the same session.

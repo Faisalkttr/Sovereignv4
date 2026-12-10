@@ -14,7 +14,6 @@ any single ticker:
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -114,6 +113,13 @@ with tab_concentration:
             limit=lambda d: d["limit"].map(lambda x: f"{x:.2%}"),
             excess=lambda d: d["excess"].map(lambda x: f"{x:.2%}"),
         ), use_container_width=True, hide_index=True)
+
+    if not result["weights_sum_ok"]:
+        st.error(f"Grid weights sum to {result['total_weight']:.2%}, not 100% -- check structural_grid.py.")
+    with st.expander("Largest single positions (after splitting each layer across its tickers)"):
+        top = result["position_weights"].head(25).rename("target weight").reset_index()
+        top["target weight"] = top["target weight"].map(lambda x: f"{x:.2%}")
+        st.dataframe(top, use_container_width=True, hide_index=True)
 
     with st.expander("Full layer breakdown"):
         layer_display = result["layer_totals"].copy()

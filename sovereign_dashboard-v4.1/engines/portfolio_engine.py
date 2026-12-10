@@ -23,7 +23,6 @@ WHAT THIS DELIBERATELY DOES NOT DO
   and tickers you've already chosen, is the RESULT a sane portfolio?
 """
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -69,13 +68,18 @@ def check_concentration(universe_rows: list[dict], limits: dict = None, ignore_t
     df = pd.DataFrame(universe_rows)
     scoreable_df = df[~df["ticker"].isin(ignore_tickers)]
 
+    # Position size = the ticker's own slice of its layer (target_weight), summed across every
+    # layer it appears in. Falls back to the layer ceiling for legacy rows without target_weight.
+    weight_col = "target_weight" if "target_weight" in df.columns else "effective_weight"
+    per_ticker = scoreable_df.groupby("ticker")[weight_col].sum()
+
     position_breaches = []
-    for _, row in scoreable_df.iterrows():
-        if row["effective_weight"] > limits["max_single_position"]:
+    for ticker, weight in per_ticker.items():
+        if weight > limits["max_single_position"]:
             position_breaches.append({
-                "name": row["ticker"], "weight": row["effective_weight"],
+                "name": ticker, "weight": weight,
                 "limit": limits["max_single_position"],
-                "excess": row["effective_weight"] - limits["max_single_position"],
+                "excess": weight - limits["max_single_position"],
             })
 
     layer_totals = df.groupby(["section", "layer"])["effective_weight"].first().reset_index()
@@ -117,6 +121,9 @@ def check_concentration(universe_rows: list[dict], limits: dict = None, ignore_t
         "cash_buffer": cash_buffer,
         "section_totals": section_totals_series.to_dict(),
         "layer_totals": layer_totals,
+        "total_weight": float(section_totals_series.sum()),
+        "weights_sum_ok": abs(float(section_totals_series.sum()) - 1.0) < 1e-6,
+        "position_weights": per_ticker.sort_values(ascending=False),
     }
 
 

@@ -27,6 +27,7 @@ WHAT IT DOESN'T DO
 
 import concurrent.futures
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,7 @@ from engines import quality_engine
 from structural_grid import (
     CORE_ELIGIBLE_TICKERS,
     NON_EQUITY_TICKERS,
+    aggregate_by_ticker,
     flatten_universe,
 )
 
@@ -53,6 +55,8 @@ st.caption(
 
 UNIVERSE = flatten_universe()
 UNIVERSE_DF = pd.DataFrame(UNIVERSE)
+# One entry per unique ticker; a ticker listed in two layers (e.g. FANUY) gets both weights summed.
+TICKER_INFO = aggregate_by_ticker(UNIVERSE)
 
 # ----------------------------------------------------------------------
 # Sidebar controls (shared by both tabs)
@@ -66,8 +70,19 @@ total_portfolio_value = st.sidebar.number_input(
 )
 
 st.sidebar.header("🌐 Macro Overlay (manual)")
+_macro_reading = st.session_state.get("macro_reading")
+_use_macro_auto = False
+if _macro_reading and _macro_reading.get("allocation_target"):
+    _auto = min(max(_macro_reading["governed_target"] / _macro_reading["allocation_target"], 0.0), 2.0)
+    _use_macro_auto = st.sidebar.checkbox(
+        f"Use Macro Engine reading ({_auto:.2f}x)", value=True,
+        help="Macro page's governed target / its policy target, from this session. "
+             f"{_macro_reading.get('note', '')}",
+    )
 macro_multiplier = st.sidebar.slider(
-    "Macro regime multiplier", min_value=0.0, max_value=2.0, value=1.0, step=0.05,
+    "Macro regime multiplier", min_value=0.0, max_value=2.0,
+    value=float(round(_auto / 0.05) * 0.05) if _use_macro_auto else 1.0, step=0.05,
+    disabled=_use_macro_auto,
     help="Read this off the Macro Engine page (governed_target / your normal target, roughly) "
          "and enter it here. 1.0 = neutral / no macro adjustment. This scales every risk-asset "
          "suggested deployment below; it is NOT re-derived from FRED inside this page.",
@@ -98,14 +113,52 @@ floors_cfg = {"crunch": core_crunch_floor, "transition": core_transition_floor, 
 # lives in exactly one place, not duplicated per-tab.
 # ----------------------------------------------------------------------
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_engine_metrics(
+# Success-only cache. st.cache_data would also cache a failed fetch (rate limit, timeout) for the
+# whole TTL, so one bad Yahoo response would stick a ticker at "N/A" for 30 minutes. Here a result
+# is stored only if at least one engine produced a score.
+_CACHE_TTL = 1800
+
+
+@st.cache_resource
+def _metric_cache() -> tuple:
+    return {}, threading.Lock()
+
+
+# Resolved on the main script thread (worker threads have no Streamlit script context).
+_CACHE, _CACHE_LOCK = _metric_cache()
+
+
+def _fetch_cache_clear():
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def _fetch_engine_metrics(*args) -> dict:
+    import time as _t
+    cache = _CACHE
+    with _CACHE_LOCK:
+        hit = cache.get(args)
+        if hit and _t.time() - hit[0] < _CACHE_TTL:
+            return dict(hit[1])
+    row = _compute_engine_metrics(*args)
+    if pd.notna(row.get("Conviction Score")):
+        with _CACHE_LOCK:
+            cache[args] = (_t.time(), row)
+    return dict(row)
+
+
+if st.sidebar.button("🔄 Clear cached scan data", help="Forces a fresh Yahoo fetch on the next scan."):
+    _fetch_cache_clear()
+    st.sidebar.success("Cache cleared.")
+
+
+def _compute_engine_metrics(
     ticker: str,
     is_core: bool,
     lookback_years: int,
     z_threshold: float,
     macro_mode_for_valuation: str,
-    floors_cfg: dict,
+    floors_cfg: tuple,
 ) -> dict:
     """
     The expensive part of scan_ticker: the actual Valuation + Expectations
@@ -116,6 +169,7 @@ def _fetch_engine_metrics(
         data from Yahoo for tickers already scanned.
       - Scanning the same ticker in both the Grid tab and the Ad-Hoc tab
         (with the same is_core flag) only fetches it once.
+    Failed fetches are not cached (see _fetch_engine_metrics).
     Deliberately does NOT take macro_multiplier or total_portfolio_value
     as arguments -- those only affect the cheap blend step in
     scan_ticker(), so moving the macro slider or changing portfolio value
@@ -151,7 +205,7 @@ def _fetch_engine_metrics(
             status_stance, val_mult, explanation, _ = valuation_engine.sovereign_allocation_engine(
                 ticker=ticker, is_core=is_core, z_score=z_score, robust_z_score=robust_z,
                 z_threshold=z_threshold, percentile=diags["percentile"], skewness=diags["skewness"],
-                macro_mode=macro_mode_for_valuation, floors=floors_cfg,
+                macro_mode=macro_mode_for_valuation, floors=dict(floors_cfg),
             )
             row["Valuation Status"] = status_stance
             row["Valuation Multiplier"] = val_mult
@@ -231,7 +285,7 @@ def scan_ticker(ticker: str, is_core: bool) -> dict:
     """
     row = dict(_fetch_engine_metrics(
         ticker, is_core, lookback_years, z_threshold,
-        macro_mode_for_valuation, floors_cfg,
+        macro_mode_for_valuation, tuple(sorted(floors_cfg.items())),
     ))
     effective_mult = row.pop("_effective_mult_premacro", None)
     if effective_mult is not None:
@@ -300,8 +354,8 @@ with tab_grid:
 
     st.subheader("🪙 Fixed Sleeves (not scored -- structural allocation only)")
     fixed_rows = UNIVERSE_DF[UNIVERSE_DF["ticker"].isin(NON_EQUITY_TICKERS)]
-    fixed_display = fixed_rows[["ticker", "effective_weight"]].copy()
-    fixed_display["Suggested $"] = fixed_display["effective_weight"] * total_portfolio_value
+    fixed_display = fixed_rows[["ticker", "target_weight"]].copy()
+    fixed_display["Suggested $"] = fixed_display["target_weight"] * total_portfolio_value
     fixed_display.columns = ["Sleeve", "Target Weight", "Suggested $"]
     fixed_display["Target Weight"] = fixed_display["Target Weight"].map(lambda x: f"{x:.1%}")
     fixed_display["Suggested $"] = fixed_display["Suggested $"].map(lambda x: f"{x:,.0f}")
@@ -334,15 +388,15 @@ with tab_grid:
                 completed += 1
                 progress.progress(completed / total, text=f"Scanned {ticker} ({completed}/{total})")
 
-                grid_row = candidate_df[candidate_df["ticker"] == ticker].iloc[0]
+                info = TICKER_INFO[ticker]
                 row = future.result()
-                row["Section"] = grid_row["section"]
-                row["Layer"] = grid_row["layer"]
-                row["Structural Weight"] = grid_row["effective_weight"]
+                row["Section"] = info["section"]
+                row["Layer"] = info["layer"]
+                row["Structural Weight"] = info["target_weight"]
 
                 deployment_mult = row.pop("Deployment Multiplier")
                 row["Suggested $ Deployment"] = (
-                    grid_row["effective_weight"] * total_portfolio_value * deployment_mult
+                    info["target_weight"] * total_portfolio_value * deployment_mult
                     if pd.notna(deployment_mult) else np.nan
                 )
                 results.append(row)
@@ -360,6 +414,15 @@ with tab_grid:
 
         st.subheader("🏆 Ranked Conviction Output")
         st.dataframe(format_results(results_df), use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Download results (CSV)", results_df.to_csv(index=False).encode("utf-8"),
+                           file_name="conviction_scan_grid.csv", mime="text/csv", key="dl_grid")
+
+        _deployed = results_df["Suggested $ Deployment"].sum()
+        _target = results_df["Structural Weight"].sum() * total_portfolio_value
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Scanned target allocation", f"{_target:,.0f}")
+        c2.metric("Suggested deployment", f"{_deployed:,.0f}")
+        c3.metric("Held back by engines", f"{max(_target - _deployed, 0):,.0f}")
 
         failed = results_df[results_df["Notes"] != ""]
         if not failed.empty:
@@ -463,6 +526,8 @@ with tab_adhoc:
 
         st.subheader("🏆 Ranked Conviction Output (ad-hoc)")
         st.dataframe(format_results(results_df), use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Download results (CSV)", results_df.to_csv(index=False).encode("utf-8"),
+                           file_name="conviction_scan_adhoc.csv", mime="text/csv", key="dl_adhoc")
 
         failed = results_df[results_df["Notes"] != ""]
         if not failed.empty:
