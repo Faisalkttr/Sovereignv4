@@ -85,7 +85,8 @@ c1.metric("ROIC", fmt_pct(metrics.get("roic")), help="NOPAT / Invested Capital")
 c2.metric("Gross Margin", fmt_pct(metrics.get("gross_margin")))
 c3.metric("FCF Margin", fmt_pct(metrics.get("fcf_margin")))
 c4.metric("Net Debt / EBITDA", fmt_ratio(metrics.get("net_debt_to_ebitda")))
-c5.metric("Share Dilution (YoY)", fmt_pct(metrics.get("dilution_rate")))
+c5.metric("Share Dilution (YoY)", fmt_pct(metrics.get("dilution_rate")),
+          help=f"Source: {metrics.get('_dilution_source', 'n/a')}. Annualised if the data points are more than a year apart.")
 
 st.divider()
 
