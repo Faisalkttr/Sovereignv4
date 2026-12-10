@@ -982,6 +982,16 @@ governed_target, governor_note = system_governor(allocation_target, kill_switch_
                                                    resolved_trigger, current_alloc, dxy_trend,
                                                    positioning_enabled, positioning_score)
 
+# Publish the reading so Home.py can pick it up without manual re-entry.
+try:
+    st.session_state["macro_reading"] = {
+        "governed_target": float(governed_target),
+        "allocation_target": float(allocation_target),
+        "note": str(governor_note),
+    }
+except Exception:
+    pass
+
 # --- 7) REBALANCING SUGGESTION ---
 # GAP FIX: this used to be computed purely from governed_target vs.
 # current_alloc, with no awareness of resolved_trigger. That let the

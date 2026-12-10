@@ -24,7 +24,7 @@ SECTIONS = {
                     "PRY.MI", "5801.T", "VRT", "AGX", "PH", "BE", "AI.PA",
                     "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID.TO", "POWL"
                 ],
-                "satellites": ["PH", "BE", "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID", "POWL"],
+                "satellites": ["PH", "BE", "FUWAY", "ZBRA", "TER", "HUBB", "ERII", "GRID.TO", "POWL"],
                 "protocol": "Industrial gases, power electrification, grid equipment, clean nuclear for data centers, HV/subsea cabling (PRY.MI), AI-DC optical/power cabling (Fujikura), DC power & liquid cooling (VRT), power EPC (PWR, AGX), motion control & power products (PH, NVT), gases (LIN). Additions: AI-factory networking/sensing (ZBRA, TER, HUBB), grid modernization (ERII, GRID/TANTALUS), power components (POWL, FUWAY).",
             },
             "Layer 3: Water & Environmental": {
@@ -123,9 +123,11 @@ SECTIONS = {
                 "weight": 0.30,
                 "tickers": [
                     "TLK", "VALE", "0883.HK", "CSUAY", "0941.HK", "BABAF", "YPF",
-                    "INDO", "ISDE.L", "HIJP", "KAP.IL", "CEO", "CHL"
+                    "INDO", "ISDE.L", "HIJP", "KAP.IL"
                 ],
-                "satellites": ["CEO", "CHL", "INDO", "ISDE.L", "HIJP", "KAP.IL"],
+                # CEO / CHL removed: delisted from the NYSE in 2021; the live lines are
+                # 0883.HK (CNOOC) and 0941.HK (China Mobile), already listed above.
+                "satellites": ["INDO", "ISDE.L", "HIJP", "KAP.IL"],
                 "protocol": "Resource-rich EM + China value: iron ore (Vale), Indonesian telecom (TLK/INDO), Chinese cash traps (Alibaba/BABAF, China Mobile/0941.HK, Shenhua/CSUAY, CNOOC/0883.HK), LatAm energy (YPF), diversified EM infra (ISDE, HIJP, KAP).",
             },
         },
@@ -214,9 +216,43 @@ SECTIONS = {
 SATELLITE = {}
 
 
+# Relative sizing inside a layer. A layer's weight is a CEILING shared by every
+# ticker in it, so each ticker gets: ceiling x (its relative weight / sum of
+# relative weights in the layer). Core names count 1.0, satellites and
+# "light_only" names count SATELLITE_FACTOR. A layer may also carry an explicit
+# "ticker_weights": {ticker: relative_weight} dict to override this.
+SATELLITE_FACTOR = 0.5
+
+
+def _relative_weights(layer: dict) -> dict:
+    tickers = layer["tickers"]
+    explicit = layer.get("ticker_weights") or {}
+    satellites = set(layer.get("satellites", []))
+    light = set(layer.get("light_only", []))
+    rel = {}
+    for t in tickers:
+        if t in explicit:
+            rel[t] = float(explicit[t])
+        elif t in satellites or t in light:
+            rel[t] = SATELLITE_FACTOR
+        else:
+            rel[t] = 1.0
+    total = sum(rel.values())
+    if total <= 0:
+        rel = {t: 1.0 for t in tickers}
+        total = float(len(tickers))
+    return {t: w / total for t, w in rel.items()}
+
+
 def flatten_universe() -> list[dict]:
     """
     Flattens SECTIONS (+ SATELLITE, empty) into one row-per-ticker list.
+
+    effective_weight = section target x layer weight (the layer CEILING, shared by
+    every ticker in the layer; kept for backward compatibility).
+    target_weight    = that ceiling split across the layer's tickers (see
+    _relative_weights). Summed over all rows it equals 100% of the portfolio, so
+    it is the number to use for sizing dollars and per-position limits.
     """
     rows = []
     for section_name, section in SECTIONS.items():
@@ -224,6 +260,8 @@ def flatten_universe() -> list[dict]:
         if "layers" in section:
             for layer_name, layer in section["layers"].items():
                 satellites = set(layer.get("satellites", []))
+                split = _relative_weights(layer)
+                ceiling = (target_pct or 0) * layer["weight"]
                 for ticker in layer["tickers"]:
                     rows.append({
                         "ticker": ticker,
@@ -231,7 +269,8 @@ def flatten_universe() -> list[dict]:
                         "layer": layer_name,
                         "layer_weight": layer["weight"],
                         "section_target_pct": target_pct,
-                        "effective_weight": (target_pct or 0) * layer["weight"],
+                        "effective_weight": ceiling,
+                        "target_weight": ceiling * split[ticker],
                         "protocol": layer.get("protocol", ""),
                         "group": "core",
                         "role": "satellite" if ticker in satellites else "core",
@@ -245,11 +284,33 @@ def flatten_universe() -> list[dict]:
                     "layer_weight": 1.0,
                     "section_target_pct": target_pct,
                     "effective_weight": target_pct or 0,
+                    "target_weight": (target_pct or 0) / len(section["tickers"]),
                     "protocol": section.get("protocol", ""),
                     "group": "core",
                     "role": "core",
                 })
     return rows
+
+
+def aggregate_by_ticker(rows: list[dict] | None = None) -> dict:
+    """
+    One entry per unique ticker, summing target_weight across every layer it
+    appears in (e.g. FANUY sits in both AI/SEMIS and ROBOTICS). Returns
+    {ticker: {"target_weight", "section", "layer", "role", "placements"}} where
+    section/layer name the largest placement.
+    """
+    rows = rows if rows is not None else flatten_universe()
+    out = {}
+    for r in rows:
+        e = out.setdefault(r["ticker"], {"target_weight": 0.0, "placements": [], "_best": -1.0})
+        e["target_weight"] += r["target_weight"]
+        e["placements"].append(f"{r['section']} / {r['layer']}")
+        if r["target_weight"] > e["_best"]:
+            e["_best"] = r["target_weight"]
+            e.update(section=r["section"], layer=r["layer"], role=r["role"])
+    for e in out.values():
+        e.pop("_best", None)
+    return out
 
 
 NON_EQUITY_TICKERS = {"BTC", "GOLD", "CASH"}
@@ -272,7 +333,7 @@ SECTION_TARGETS = {n: s.get("target_pct") for n, s in SECTIONS.items()}
 
 __all__ = [
     "SECTIONS", "CORE_SECTIONS", "GRID", "SATELLITE", "SAT",
-    "flatten_universe", "UNIVERSE", "NON_EQUITY_TICKERS", "NON_EQUITY",
+    "flatten_universe", "aggregate_by_ticker", "SATELLITE_FACTOR", "UNIVERSE", "NON_EQUITY_TICKERS", "NON_EQUITY",
     "CORE_ELIGIBLE_TICKERS", "CORE_ELIGIBLE", "SECTION_TARGETS",
 ]
 
