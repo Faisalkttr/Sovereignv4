@@ -16,7 +16,7 @@ import streamlit as st
 import sys
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from engines.expectations_engine import SovereignExpectationsEngine
 
 st.set_page_config(

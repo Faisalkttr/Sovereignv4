@@ -30,7 +30,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from structural_grid import NON_EQUITY_TICKERS, flatten_universe
 
 st.set_page_config(page_title="Sovereign Ticker Verifier", page_icon="🔍", layout="wide")
