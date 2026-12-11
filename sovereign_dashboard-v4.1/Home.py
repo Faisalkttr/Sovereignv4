@@ -34,16 +34,22 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-sys.path.append(str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engines.expectations_engine import SovereignExpectationsEngine
 from engines import valuation_engine
 from engines import quality_engine
-from structural_grid import (
-    CORE_ELIGIBLE_TICKERS,
-    NON_EQUITY_TICKERS,
-    aggregate_by_ticker,
-    flatten_universe,
-)
+import importlib
+
+import structural_grid as _sg
+
+# Streamlit keeps imported modules in memory across redeploys, so after an update an old
+# structural_grid can still be loaded. Reload it once if it predates the current API.
+if not hasattr(_sg, "aggregate_by_ticker"):
+    _sg = importlib.reload(_sg)
+CORE_ELIGIBLE_TICKERS = _sg.CORE_ELIGIBLE_TICKERS
+NON_EQUITY_TICKERS = _sg.NON_EQUITY_TICKERS
+aggregate_by_ticker = _sg.aggregate_by_ticker
+flatten_universe = _sg.flatten_universe
 
 st.set_page_config(page_title="Sovereign Conviction Engine", page_icon="🏆", layout="wide")
 

@@ -12,7 +12,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from engines import quality_engine
 
 st.set_page_config(page_title="Sovereign Quality Engine", page_icon="🏗️", layout="wide")
@@ -85,7 +85,8 @@ c1.metric("ROIC", fmt_pct(metrics.get("roic")), help="NOPAT / Invested Capital")
 c2.metric("Gross Margin", fmt_pct(metrics.get("gross_margin")))
 c3.metric("FCF Margin", fmt_pct(metrics.get("fcf_margin")))
 c4.metric("Net Debt / EBITDA", fmt_ratio(metrics.get("net_debt_to_ebitda")))
-c5.metric("Share Dilution (YoY)", fmt_pct(metrics.get("dilution_rate")))
+c5.metric("Share Dilution (YoY)", fmt_pct(metrics.get("dilution_rate")),
+          help=f"Source: {metrics.get('_dilution_source', 'n/a')}. Annualised if the data points are more than a year apart.")
 
 st.divider()
 
@@ -117,7 +118,15 @@ else:
 
 with st.expander("Raw statement components"):
     raw = {k.lstrip("_"): v for k, v in metrics.items() if k.startswith("_")}
-    raw_df = pd.DataFrame([(k, v) for k, v in raw.items()], columns=["Component", "Value"])
+    # Mixed numbers and text (dilution source / diagnostics) -> render everything as text.
+    def _fmt_raw(v):
+        if isinstance(v, str):
+            return v
+        if v is None or pd.isna(v):
+            return "n/a"
+        return f"{v:,.4f}" if isinstance(v, float) and abs(v) < 1000 else f"{v:,.0f}"
+
+    raw_df = pd.DataFrame([(k, _fmt_raw(v)) for k, v in raw.items()], columns=["Component", "Value"])
     st.dataframe(raw_df, use_container_width=True, hide_index=True)
 
 st.caption(

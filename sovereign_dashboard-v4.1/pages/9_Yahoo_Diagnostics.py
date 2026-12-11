@@ -17,7 +17,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 st.set_page_config(page_title="Yahoo Diagnostics", page_icon="🩺", layout="wide")
 st.title("🩺 Yahoo / yfinance Diagnostics")

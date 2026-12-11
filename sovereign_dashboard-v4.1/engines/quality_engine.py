@@ -267,6 +267,75 @@ def _prior_year_value(df, row_label):
     return row.iloc[1] if len(row) > 1 else np.nan
 
 
+_SHARE_ROWS_INCOME = ["Diluted Average Shares", "DilutedAverageShares", "Basic Average Shares",
+                      "BasicAverageShares", "Weighted Average Shares Diluted"]
+_SHARE_ROWS_BALANCE = ["Ordinary Shares Number", "OrdinarySharesNumber", "Share Issued", "ShareIssued"]
+
+
+def _dilution_from_row(df, candidates):
+    """
+    Annualised share-count change from the two most recent NON-NaN points of the
+    first usable row in `candidates`. Yahoo often leaves the newest or oldest year blank,
+    so gaps are skipped and a gap longer than one year is annualised, not read as one year.
+    Returns (rate, shares_now, shares_prior) or None.
+    """
+    if df is None or df.empty:
+        return None
+    for label in candidates:
+        row_label = _first_present(df, [label])
+        if row_label is None:
+            continue
+        row = pd.to_numeric(df.loc[row_label], errors="coerce").dropna()
+        row = row[row > 0]
+        if len(row) < 2:
+            continue
+        try:
+            row.index = pd.to_datetime(row.index)
+            row = row.sort_index(ascending=False)
+            years = (row.index[0] - row.index[1]).days / 365.25
+        except Exception:
+            years = 1.0  # unparseable column labels: assume yfinance's newest-first annual order
+        now, prior = float(row.iloc[0]), float(row.iloc[1])
+        ratio = now / prior
+        rate = ratio - 1.0 if not (1.5 < years < 10) else ratio ** (1.0 / years) - 1.0
+        return rate, now, prior
+    return None
+
+
+def _dilution_from_share_history(stock):
+    """Fallback: yfinance share-count history, latest vs the point nearest one year earlier."""
+    try:
+        hist = stock.get_shares_full(start=(pd.Timestamp.today() - pd.Timedelta(days=800)).strftime("%Y-%m-%d"))
+        if hist is None or len(hist) < 2:
+            return None
+        hist = pd.to_numeric(hist, errors="coerce").dropna()
+        hist = hist[hist > 0]
+        hist.index = pd.to_datetime(hist.index).tz_localize(None)
+        hist = hist.sort_index()
+        latest_date, now = hist.index[-1], float(hist.iloc[-1])
+        target = latest_date - pd.Timedelta(days=365)
+        older = hist[hist.index <= target + pd.Timedelta(days=45)]
+        if older.empty:
+            return None
+        prior = float(older.iloc[-1])
+        return now / prior - 1.0, now, prior
+    except Exception:
+        return None
+
+
+def get_dilution(stock, income, balance):
+    """Tries income-statement rows, then balance-sheet rows, then share history. -> (rate, now, prior, source)."""
+    for df, labels, src in ((income, _SHARE_ROWS_INCOME, "income statement"),
+                            (balance, _SHARE_ROWS_BALANCE, "balance sheet")):
+        res = _dilution_from_row(df, labels)
+        if res:
+            return (*res, src)
+    res = _dilution_from_share_history(stock)
+    if res:
+        return (*res, "share history")
+    return np.nan, np.nan, np.nan, "unavailable"
+
+
 class _QualityFetchError(Exception):
     """Carries a failed fetch out of the cached function so st.cache_data does NOT store it."""
 
@@ -400,15 +469,14 @@ def _build_quality_data(ticker: str):
         )
 
         # --- Dilution ---
-        shares_row = _first_present(income, ["Diluted Average Shares", "DilutedAverageShares",
-                                              "Basic Average Shares"])
-        shares_now = _latest_value(income, shares_row)
-        shares_prior = _prior_year_value(income, shares_row)
-        dilution_rate = (
-            (shares_now - shares_prior) / shares_prior
-            if not np.isnan(shares_now) and not np.isnan(shares_prior) and shares_prior != 0
-            else np.nan
-        )
+        dilution_rate, shares_now, shares_prior, dilution_source = get_dilution(stock, income, balance)
+        # If every route failed, record which share-like rows Yahoo DID return so the cause is visible.
+        share_rows_seen = ""
+        if dilution_source == "unavailable":
+            seen = [f"{name}: {lbl}" for name, df in (("income", income), ("balance", balance))
+                    if df is not None and not df.empty
+                    for lbl in df.index if "share" in str(lbl).lower()]
+            share_rows_seen = "; ".join(seen) or "no share-count rows returned by Yahoo"
 
         metrics = {
             "roic": roic,
@@ -420,11 +488,11 @@ def _build_quality_data(ticker: str):
             "_revenue": revenue, "_gross_profit": gross_profit, "_ebit": ebit,
             "_nopat": nopat, "_invested_capital": invested_capital, "_fcf": fcf,
             "_net_debt": net_debt, "_ebitda": ebitda,
-            "_shares_now": shares_now, "_shares_prior": shares_prior,
+            "_shares_now": shares_now, "_shares_prior": shares_prior, "_dilution_source": dilution_source, "_share_rows_seen": share_rows_seen,
             "_effective_tax_rate": effective_tax_rate,
         }
 
-        if all(np.isnan(v) for k, v in metrics.items() if not k.startswith("_")):
+        if all(np.isnan(v) for k, v in metrics.items() if not k.startswith("_") and not isinstance(v, str)):
             return None, (
                 "All five quality metrics were unresolvable from available statement rows. "
                 f"income labels={[str(x) for x in income.index[:12]]}, "
