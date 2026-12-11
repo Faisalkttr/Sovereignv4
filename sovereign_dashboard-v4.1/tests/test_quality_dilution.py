@@ -54,3 +54,17 @@ def test_falls_back_to_share_history():
 def test_unavailable_returns_nan():
     rate, *_, src = qe.get_dilution(NoHistory(), pd.DataFrame(), pd.DataFrame())
     assert np.isnan(rate) and src == "unavailable"
+
+
+def test_quality_page_renders_with_text_and_nan_raw_components(monkeypatch):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    metrics = {"roic": .8, "gross_margin": .5, "fcf_margin": .3, "net_debt_to_ebitda": .3,
+               "dilution_rate": np.nan, "_revenue": 4.7e11, "_shares_now": np.nan,
+               "_dilution_source": "unavailable", "_share_rows_seen": "no share-count rows returned by Yahoo"}
+    monkeypatch.setattr(qe, "get_quality_data", lambda t: (metrics, None))
+    page = str(Path(__file__).resolve().parent.parent / "pages" / "4_Quality_Engine.py")
+    at = AppTest.from_file(page, default_timeout=60).run()
+    assert not at.exception, [e.value for e in at.exception]

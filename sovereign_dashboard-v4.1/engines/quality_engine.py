@@ -470,6 +470,13 @@ def _build_quality_data(ticker: str):
 
         # --- Dilution ---
         dilution_rate, shares_now, shares_prior, dilution_source = get_dilution(stock, income, balance)
+        # If every route failed, record which share-like rows Yahoo DID return so the cause is visible.
+        share_rows_seen = ""
+        if dilution_source == "unavailable":
+            seen = [f"{name}: {lbl}" for name, df in (("income", income), ("balance", balance))
+                    if df is not None and not df.empty
+                    for lbl in df.index if "share" in str(lbl).lower()]
+            share_rows_seen = "; ".join(seen) or "no share-count rows returned by Yahoo"
 
         metrics = {
             "roic": roic,
@@ -481,7 +488,7 @@ def _build_quality_data(ticker: str):
             "_revenue": revenue, "_gross_profit": gross_profit, "_ebit": ebit,
             "_nopat": nopat, "_invested_capital": invested_capital, "_fcf": fcf,
             "_net_debt": net_debt, "_ebitda": ebitda,
-            "_shares_now": shares_now, "_shares_prior": shares_prior, "_dilution_source": dilution_source,
+            "_shares_now": shares_now, "_shares_prior": shares_prior, "_dilution_source": dilution_source, "_share_rows_seen": share_rows_seen,
             "_effective_tax_rate": effective_tax_rate,
         }
 

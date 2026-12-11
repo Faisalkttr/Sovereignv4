@@ -118,7 +118,15 @@ else:
 
 with st.expander("Raw statement components"):
     raw = {k.lstrip("_"): v for k, v in metrics.items() if k.startswith("_")}
-    raw_df = pd.DataFrame([(k, v) for k, v in raw.items()], columns=["Component", "Value"])
+    # Mixed numbers and text (dilution source / diagnostics) -> render everything as text.
+    def _fmt_raw(v):
+        if isinstance(v, str):
+            return v
+        if v is None or pd.isna(v):
+            return "n/a"
+        return f"{v:,.4f}" if isinstance(v, float) and abs(v) < 1000 else f"{v:,.0f}"
+
+    raw_df = pd.DataFrame([(k, _fmt_raw(v)) for k, v in raw.items()], columns=["Component", "Value"])
     st.dataframe(raw_df, use_container_width=True, hide_index=True)
 
 st.caption(
